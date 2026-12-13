@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from sentinel.receipt import Receipt, ReceiptChain
 
 
@@ -163,3 +165,63 @@ def test_output_hash_none_for_gate_events(key_pair, data_dir):
     chain = ReceiptChain(data_dir / "receipts.jsonl", priv, pub)
     receipt = chain.append("read", {"path": "/test"}, None, "idle", "gate_allow")
     assert receipt.tool_output_hash is None
+
+
+# Lines a crash, a disk error or a hand edit can leave in a chain. Each of
+# these used to raise from verify_chain or get_receipts (JSONDecodeError,
+# UnicodeDecodeError, TypeError, KeyError, RecursionError) instead of being
+# reported or skipped.
+BAD_LINES = [
+    b'{"seq": 0, "tool_na',                       # cut off mid-write
+    b"\x80\x81",                                  # not UTF-8
+    b"null",
+    b"[1, 2]",
+    b"{}",
+    b'{"id": "x"}',                                # fields missing
+    b"[" * 100_000 + b"]" * 100_000,              # nested past the recursion limit
+]
+
+
+def _receipt_with(**fields) -> bytes:
+    base = {
+        "id": "x", "seq": 0, "timestamp": 0.0, "tool_name": "read",
+        "tool_input_hash": "", "tool_output_hash": None, "state": "idle",
+        "prev_hash": "", "event": "gate_allow", "signature": "",
+    }
+    return json.dumps({**base, **fields}).encode()
+
+
+BAD_LINES += [
+    _receipt_with(prev_hash=None),                  # prev_hash[:16] on None
+    _receipt_with(seq="0"),
+    _receipt_with(extra="field"),                  # unknown fields are ignored, as in Rust
+]
+
+
+@pytest.mark.parametrize("bad", BAD_LINES, ids=range(len(BAD_LINES)))
+@pytest.mark.parametrize("position", ["first", "middle", "last"])
+def test_bad_line_is_reported_not_raised(key_pair, data_dir, bad, position):
+    priv, pub, _ = key_pair
+    path = data_dir / "receipts.jsonl"
+    chain = ReceiptChain(path, priv, pub)
+    chain.append("read", {"a": 1}, None, "idle", "gate_allow")
+    chain.append("write", {"b": 2}, None, "idle", "gate_allow")
+    lines = path.read_bytes().split(b"\n")[:-1]
+    at = {"first": 0, "middle": 1, "last": len(lines)}[position]
+    lines.insert(at, bad)
+    path.write_bytes(b"\n".join(lines) + b"\n")
+
+    valid, last_seq, msg = chain.verify_chain()
+    assert not valid
+    assert last_seq == at - 1
+    assert msg.startswith((f"Line {at}:", "Seq "))
+    good = [r.tool_name for r in chain.get_receipts()]
+    assert "read" in good and "write" in good
+
+    if position != "last":
+        assert ReceiptChain(path, priv, pub).length == 2
+    elif b"extra" in bad:
+        assert ReceiptChain(path, priv, pub).length == 1  # its own seq 0, plus one
+    else:
+        with pytest.raises(ValueError, match="receipt tail"):
+            ReceiptChain(path, priv, pub)
