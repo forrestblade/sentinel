@@ -138,3 +138,35 @@ def test_invalid_regex_in_guard(tmp_path):
     }))
     with pytest.raises(ConfigError, match="regex"):
         load_config(config_file)
+
+
+# Each of these used to escape load_config as a YAMLError, UnicodeDecodeError,
+# AttributeError or TypeError instead of a ConfigError.
+@pytest.mark.parametrize("text", [
+    b"\x80",                                             # not UTF-8
+    b"\x00",                                             # YAML refuses NUL
+    b"fsm: {",                                           # not YAML
+    b"server: [1]\nfsm: {initial_state: a, states: {a: {}}}",
+    b"server: {data_dir: 5}\nfsm: {initial_state: a, states: {a: {}}}",
+    b"fsm: [a]",
+    b"fsm: {initial_state: a, states: [a]}",
+    b"fsm: {initial_state: a, states: {a: null}}",
+    b"fsm: {initial_state: a, states: {a: {allowed_tools: 5}}}",
+    b"fsm: {initial_state: a, states: {a: {allowed_tools: [5]}}}",
+    b"fsm: {initial_state: [a], states: {a: {}}}",
+    b"fsm: {initial_state: a, states: {a: {}}, transitions: [a]}",
+    b"fsm: {initial_state: a, states: {a: {}}, transitions: [{from: [a], to: a}]}",
+    b"fsm: {initial_state: a, states: {a: {}}, transitions: [{from: a, to: a, guards: [x]}]}",
+    b"fsm: {initial_state: a, states: {a: {}}, transitions: [{from: a, to: a, guards: [{field: f, pattern: 5}]}]}",
+])
+def test_malformed_config_raises_config_error(tmp_path, text):
+    config_file = tmp_path / "sentinel.yaml"
+    config_file.write_bytes(text)
+    with pytest.raises(ConfigError) as info:
+        load_config(config_file)
+    assert str(info.value)
+
+
+def test_missing_config_raises_config_error(tmp_path):
+    with pytest.raises(ConfigError, match="Failed to read config"):
+        load_config(tmp_path / "missing.yaml")
