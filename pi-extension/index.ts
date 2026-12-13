@@ -4,6 +4,14 @@ import { spawn } from "node:child_process";
 const SENTINEL_URL = process.env.SENTINEL_URL ?? "http://127.0.0.1:9800";
 const SENTINEL_COMMAND = process.env.SENTINEL_COMMAND ?? "sentinel";
 const SENTINEL_CONFIG = process.env.SENTINEL_CONFIG;
+// Every request to the server gives up after this long, so a server that accepts
+// connections but never answers cannot hold up pi (fail-open).
+const SENTINEL_TIMEOUT_MS = Number(process.env.SENTINEL_TIMEOUT_MS) || 3000;
+
+function deadline(signal?: AbortSignal) {
+  const timeout = AbortSignal.timeout(SENTINEL_TIMEOUT_MS);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
 
 type Transition = { to: string; trigger: string; guards?: Array<{ field: string; pattern: string }> };
 export type SentinelState =
@@ -25,14 +33,14 @@ async function post(path: string, body: unknown, signal?: AbortSignal) {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
-    signal,
+    signal: deadline(signal),
   });
   if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
   return response.json() as Promise<any>;
 }
 
 async function get(path: string, signal?: AbortSignal) {
-  const response = await fetch(`${SENTINEL_URL}${path}`, { signal });
+  const response = await fetch(`${SENTINEL_URL}${path}`, { signal: deadline(signal) });
   if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
   return response.json() as Promise<any>;
 }
