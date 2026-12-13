@@ -297,6 +297,8 @@ fn start_serves_health_endpoint() {
     let data_dir = std::path::PathBuf::from(&config.server.data_dir);
     fs::create_dir_all(&data_dir).unwrap();
     generate_keypair(&data_dir.join("keys")).unwrap();
+    // A stale PID file, as Ctrl+C leaves it, does not stop the start.
+    fs::write(data_dir.join("sentinel.pid"), "99999999").unwrap();
 
     let exe = assert_cmd::cargo::cargo_bin("sentinel");
     let mut child = std::process::Command::new(exe)
@@ -379,6 +381,32 @@ fn status_tells_a_live_pid_from_a_stale_or_invalid_one() {
             .success()
             .stdout(predicate::str::contains(expected));
     }
+}
+
+/// A second `start` on the same data dir is refused, as in Python, and leaves
+/// the running server's PID file alone; before, it wrote its own PID over it
+/// and, when the port was taken, deleted the file on its way out.
+#[test]
+fn start_refuses_while_the_pid_file_names_a_live_process() {
+    let dir = TempDir::new().unwrap();
+    let config_path = write_config(&dir);
+    let config = load_config(&config_path).unwrap();
+    let data_dir = std::path::PathBuf::from(&config.server.data_dir);
+    fs::create_dir_all(&data_dir).unwrap();
+    let pid_path = data_dir.join("sentinel.pid");
+    let own = std::process::id().to_string();
+    fs::write(&pid_path, &own).unwrap();
+
+    // Without the check the server would start and serve until killed.
+    bin()
+        .args(["--config", config_path.to_str().unwrap(), "start"])
+        .timeout(std::time::Duration::from_secs(10))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(format!(
+            "Sentinel already running (PID {own})"
+        )));
+    assert_eq!(fs::read_to_string(&pid_path).unwrap(), own);
 }
 
 /// A PID file that does not hold a positive integer is reported, not taken

@@ -190,6 +190,11 @@ fn start(config_path: PathBuf, host: Option<String>, port: Option<u16>) -> Resul
     let bind_port = port.unwrap_or(config.server.port);
     let data_dir = PathBuf::from(&config.server.data_dir);
     fs::create_dir_all(&data_dir).map_err(|error| error.to_string())?;
+    if let Some(pid) =
+        read_pid(&data_dir.join("sentinel.pid")).filter(|pid| is_process_running(*pid))
+    {
+        return Err(format!("Sentinel already running (PID {pid})"));
+    }
     fs::write(
         data_dir.join("sentinel.pid"),
         std::process::id().to_string(),

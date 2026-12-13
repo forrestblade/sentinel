@@ -107,8 +107,7 @@ Every route is open to any process that can reach the port, so any local program
 
 ## 16. What if two writers append to one chain?
 
-Each server reads the chain's last receipt once, when it opens the chain, and links every later receipt to what it wrote itself. Two writers on one file (two servers on the same data dir, or a CLI and a server) therefore both link to the same receipt, and from the second one on `verify` reports the chain broken. Python takes a file lock for each write, which keeps lines whole but does not re-read the tail; Rust takes no lock. Python's `sentinel start` refuses while `sentinel.pid` names a live process. Rust's `sentinel start` does not check: it writes its own PID over the file, so a second Rust server on another port runs on the same chain, and a second one on the same port fails to bind and then deletes the running server's PID file on its way out (seen on 2026-12-13).
+Each server reads the chain's last receipt once, when it opens the chain, and links every later receipt to what it wrote itself. Two writers on one file (two servers on the same data dir, or a CLI and a server) therefore both link to the same receipt, and from the second one on `verify` reports the chain broken. Python takes a file lock for each write, which keeps lines whole but does not re-read the tail; Rust takes no lock. Both `sentinel start` commands refuse while `sentinel.pid` names a live process (Rust since 2026-12-13; before, a second Rust server wrote its PID over the file and, when the port was taken, deleted the running server's PID file on its way out). That stops a second server started with `sentinel start` on the same data dir, Python or Rust; the other cases above remain.
 
 - Leave it, and say in the docs that one data dir has one server.
 - Lock the chain file for the whole append and re-read the tail under the lock, in both.
-- Refuse to start when another live server's PID file is in the data dir.
