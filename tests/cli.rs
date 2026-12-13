@@ -1,7 +1,10 @@
 use assert_cmd::Command;
 use predicates::prelude::*;
 use sentinel::{
-    config::load_config, crypto::generate_keypair, fsm::SentinelFsm, receipt::ReceiptChain,
+    config::load_config,
+    crypto::{generate_keypair, sha256_hex, sign},
+    fsm::SentinelFsm,
+    receipt::{Receipt, ReceiptChain},
 };
 use serde_json::json;
 use std::{
@@ -126,6 +129,43 @@ fn verify_reports_valid_chain() {
         .assert()
         .success()
         .stdout(predicate::str::contains("Chain valid: 1 receipts verified"));
+}
+
+/// The count is the number of receipts checked, not the last seq plus one.
+#[test]
+fn verify_counts_receipts_checked_not_last_seq() {
+    let dir = TempDir::new().unwrap();
+    let config_path = write_config(&dir);
+    let config = load_config(&config_path).unwrap();
+    let data_dir = std::path::PathBuf::from(&config.server.data_dir);
+    fs::create_dir_all(data_dir.join("keys")).unwrap();
+    let (private_key, _) = generate_keypair(&data_dir.join("keys")).unwrap();
+    let mut prev_hash = sha256_hex(b"sentinel:genesis");
+    let mut text = String::new();
+    for seq in [5, 40] {
+        let mut receipt = Receipt {
+            id: format!("id-{seq}"),
+            seq,
+            timestamp: 1.0,
+            tool_name: "read".to_string(),
+            tool_input_hash: "00".to_string(),
+            tool_output_hash: None,
+            state: "idle".to_string(),
+            prev_hash: prev_hash.clone(),
+            event: "gate_allow".to_string(),
+            signature: String::new(),
+        };
+        receipt.signature = sign(&private_key, &receipt.canonical_bytes());
+        prev_hash = sha256_hex(&receipt.canonical_bytes());
+        text += &format!("{}\n", serde_json::to_string(&receipt).unwrap());
+    }
+    fs::write(data_dir.join("receipts.jsonl"), text).unwrap();
+
+    bin()
+        .args(["--config", config_path.to_str().unwrap(), "verify"])
+        .assert()
+        .success()
+        .stdout("Chain valid: 2 receipts verified\n");
 }
 
 #[test]

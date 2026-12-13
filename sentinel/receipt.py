@@ -137,6 +137,19 @@ def _canonical_json(obj: object) -> bytes:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
 
 
+@dataclass(frozen=True)
+class ChainCheck:
+    """The result of checking a chain file."""
+
+    valid: bool
+    last_seq: int
+    """The seq of the last receipt that verified, -1 if none did."""
+    message: str
+    checked: int
+    """How many receipts verified before the end or the first failure.
+    Counted line by line, so it does not depend on the seq values."""
+
+
 class ReceiptChain:
     def __init__(
         self,
@@ -219,47 +232,54 @@ class ReceiptChain:
 
         Returns (valid, last_valid_seq, error_message).
         """
+        check = self.check_chain()
+        return check.valid, check.last_seq, check.message
+
+    def check_chain(self) -> ChainCheck:
+        """Verify the entire receipt chain and count the receipts checked."""
         if not self._chain_path.exists():
-            return True, -1, "Empty chain"
+            return ChainCheck(True, -1, "Empty chain", 0)
 
         expected_prev = sha256_hex(GENESIS_SEED.encode("utf-8"))
         last_valid = -1
+        checked = 0
 
         try:
             lines = _lines(self._chain_path)
         except OSError as e:
-            return False, -1, f"Failed to read chain: {e}"
+            return ChainCheck(False, -1, f"Failed to read chain: {e}", 0)
 
         for line_num, raw in enumerate(lines):
             try:
                 line = raw.decode("utf-8").strip()
             except UnicodeDecodeError:
-                return False, last_valid, f"Line {line_num}: invalid UTF-8"
+                return ChainCheck(False, last_valid, f"Line {line_num}: invalid UTF-8", checked)
             if not line:
                 continue
 
             try:
                 receipt = parse_receipt(line)
             except ValueError as e:
-                return False, last_valid, f"Line {line_num}: invalid JSON: {e}"
+                return ChainCheck(False, last_valid, f"Line {line_num}: invalid JSON: {e}", checked)
 
             # Verify hash chain
             if receipt.prev_hash != expected_prev:
-                return False, last_valid, (
+                return ChainCheck(False, last_valid, (
                     f"Seq {receipt.seq}: hash chain broken. "
                     f"Expected prev_hash={expected_prev[:16]}..., "
                     f"got {receipt.prev_hash[:16]}..."
-                )
+                ), checked)
 
             # Verify signature
             canonical = receipt.canonical_bytes()
             if not verify(self._public_key, canonical, receipt.signature):
-                return False, last_valid, f"Seq {receipt.seq}: invalid signature"
+                return ChainCheck(False, last_valid, f"Seq {receipt.seq}: invalid signature", checked)
 
             expected_prev = sha256_hex(canonical)
             last_valid = receipt.seq
+            checked += 1
 
-        return True, last_valid, "Chain valid"
+        return ChainCheck(True, last_valid, "Chain valid", checked)
 
     def get_receipts(
         self,

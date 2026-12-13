@@ -371,12 +371,12 @@ def verify(ctx: click.Context) -> None:
     private_key, public_key = _load_keys(data_dir / "keys")
 
     chain = ReceiptChain(chain_path, private_key, public_key)
-    valid, last_seq, msg = chain.verify_chain()
+    check = chain.check_chain()
 
-    if valid:
-        click.echo(f"Chain valid: {chain.length} receipts verified")
+    if check.valid:
+        click.echo(f"Chain valid: {check.checked} receipts verified")
     else:
-        click.echo(f"CHAIN BROKEN at seq {last_seq + 1}: {msg}", err=True)
+        click.echo(f"CHAIN BROKEN at seq {check.last_seq + 1}: {check.message}", err=True)
         sys.exit(1)
 
 

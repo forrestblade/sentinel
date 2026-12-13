@@ -421,3 +421,79 @@ fn a_repeated_receipt_field_is_refused_and_a_repeated_unknown_field_is_not() {
     assert!(message.contains("duplicate field `tool_name`"), "{message}");
     assert!(chain.get_receipts(None, None, None, None).is_empty());
 }
+
+/// Signed receipts with the given seq values, linked as the server links them.
+/// The seq field is signed but not checked against the line's position.
+fn signed_lines(private_key: &sentinel::crypto::PrivateKey, seqs: &[i64]) -> String {
+    let mut prev_hash = sentinel::crypto::sha256_hex(b"sentinel:genesis");
+    let mut text = String::new();
+    for (index, seq) in seqs.iter().enumerate() {
+        let mut receipt = Receipt {
+            id: format!("id-{index}"),
+            seq: *seq,
+            timestamp: 1.5,
+            tool_name: "read".to_string(),
+            tool_input_hash: "00".to_string(),
+            tool_output_hash: None,
+            state: "idle".to_string(),
+            prev_hash: prev_hash.clone(),
+            event: "gate_allow".to_string(),
+            signature: String::new(),
+        };
+        receipt.signature = sentinel::crypto::sign(private_key, &receipt.canonical_bytes());
+        prev_hash = sentinel::crypto::sha256_hex(&receipt.canonical_bytes());
+        text += &serde_json::to_string(&receipt).unwrap();
+        text += "\n";
+    }
+    text
+}
+
+/// `checked` counts the receipts that verified, not the last seq plus one.
+#[test]
+fn check_chain_counts_lines_not_seq_values() {
+    let (dir, private_key, public_key) = key_pair();
+    let path = dir.path().join("receipts.jsonl");
+    std::fs::write(&path, signed_lines(&private_key, &[7, 7, 100])).unwrap();
+    let chain = ReceiptChain::new(path.clone(), private_key, public_key).unwrap();
+
+    let check = chain.check_chain();
+    assert!(check.valid, "{}", check.message);
+    assert_eq!(check.checked, 3);
+    assert_eq!(check.last_seq, 100);
+    assert_eq!(chain.length(), 101);
+}
+
+#[test]
+fn check_chain_counts_only_receipts_before_the_break() {
+    let (dir, private_key, public_key) = key_pair();
+    let path = dir.path().join("receipts.jsonl");
+    let mut chain = ReceiptChain::new(path.clone(), private_key, public_key).unwrap();
+    for tool in ["read", "write", "bash"] {
+        chain
+            .append(tool, &json!({}), None, "idle", "gate_allow")
+            .unwrap();
+    }
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        format!("\n{}", text.replacen("\"write\"", "\"rm\"", 1)),
+    )
+    .unwrap();
+
+    let check = chain.check_chain();
+    assert!(!check.valid);
+    assert_eq!(check.checked, 1);
+    assert_eq!(check.last_seq, 0);
+}
+
+#[test]
+fn check_chain_on_a_missing_or_blank_file_checks_nothing() {
+    let (dir, private_key, public_key) = key_pair();
+    let path = dir.path().join("receipts.jsonl");
+    let chain = ReceiptChain::new(path.clone(), private_key, public_key).unwrap();
+    assert_eq!(chain.check_chain().checked, 0);
+    std::fs::write(&path, "\n\n").unwrap();
+    let check = chain.check_chain();
+    assert!(check.valid);
+    assert_eq!(check.checked, 0);
+}

@@ -119,3 +119,17 @@ def test_damaged_state_file_is_a_message_and_exit_1(tmp_path, command, content):
     config, data = _initialised(tmp_path)
     (data / "state.json").write_text(content)
     _assert_message(_run("--config", str(config), command), "Failed to read state: ")
+
+
+def test_verify_counts_receipts_checked_not_last_seq(tmp_path):
+    """The count is the number of receipts checked, not the last seq plus one,
+    as in the Rust CLI (tests/cli.rs)."""
+    from sentinel.crypto import load_private_key
+    from tests.test_receipt import _signed_lines
+
+    config, data = _initialised(tmp_path)
+    private_key = load_private_key(data / "keys" / "sentinel.key")
+    (data / "receipts.jsonl").write_text(_signed_lines(private_key, [5, 40]))
+    result = _run("--config", str(config), "verify")
+    assert result.exit_code == 0, result.output
+    assert result.output == "Chain valid: 2 receipts verified\n"

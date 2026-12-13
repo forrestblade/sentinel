@@ -393,12 +393,16 @@ fn verify(config_path: PathBuf) -> Result<(), String> {
         load_public_key(&key_dir.join("sentinel.pub")).map_err(|error| error.to_string())?;
     let chain = ReceiptChain::new(chain_path, private_key, public_key)
         .map_err(|error| error.to_string())?;
-    let (valid, last_seq, message) = chain.verify_chain();
-    if valid {
-        println!("Chain valid: {} receipts verified", chain.length());
+    let check = chain.check_chain();
+    if check.valid {
+        println!("Chain valid: {} receipts verified", check.checked);
         Ok(())
     } else {
-        Err(format!("CHAIN BROKEN at seq {}: {message}", last_seq + 1))
+        Err(format!(
+            "CHAIN BROKEN at seq {}: {}",
+            check.last_seq + 1,
+            check.message
+        ))
     }
 }
 

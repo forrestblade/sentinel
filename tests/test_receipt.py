@@ -256,3 +256,60 @@ def test_duplicate_unknown_field_is_ignored(key_pair, data_dir):
     """Unknown fields are ignored, repeated or not, as the Rust reader does."""
     chain = _chain_with_first_line(key_pair, data_dir, lambda line: '{"x":1,"x":{"y":1,"y":2},' + line[1:])
     assert chain.verify_chain() == (True, 1, "Chain valid")
+
+
+def _signed_lines(private_key, seqs: list[int]) -> str:
+    """Signed receipts with the given seq values, linked as the server links
+    them. The seq field is signed but not checked against the line's position."""
+    from sentinel.crypto import sha256_hex, sign
+
+    prev_hash = sha256_hex(b"sentinel:genesis")
+    lines = []
+    for index, seq in enumerate(seqs):
+        receipt = Receipt(
+            id=f"id-{index}", seq=seq, timestamp=1.5, tool_name="read",
+            tool_input_hash="00", tool_output_hash=None, state="idle",
+            prev_hash=prev_hash, event="gate_allow", signature="",
+        )
+        receipt = Receipt(**{**receipt.to_dict(), "signature": sign(private_key, receipt.canonical_bytes())})
+        prev_hash = sha256_hex(receipt.canonical_bytes())
+        lines.append(json.dumps(receipt.to_dict(), separators=(",", ":")) + "\n")
+    return "".join(lines)
+
+
+def test_check_chain_counts_lines_not_seq_values(key_pair, data_dir):
+    priv, pub, _ = key_pair
+    path = data_dir / "receipts.jsonl"
+    path.write_text(_signed_lines(priv, [7, 7, 100]))
+    chain = ReceiptChain(path, priv, pub)
+
+    check = chain.check_chain()
+    assert check.valid, check.message
+    assert check.checked == 3
+    assert check.last_seq == 100
+    assert chain.length == 101
+
+
+def test_check_chain_counts_only_receipts_before_the_break(key_pair, data_dir):
+    priv, pub, _ = key_pair
+    path = data_dir / "receipts.jsonl"
+    chain = ReceiptChain(path, priv, pub)
+    for tool in ("read", "write", "bash"):
+        chain.append(tool, {}, None, "idle", "gate_allow")
+    path.write_text("\n" + path.read_text().replace('"write"', '"rm"', 1))
+
+    check = chain.check_chain()
+    assert not check.valid
+    assert check.checked == 1
+    assert check.last_seq == 0
+
+
+def test_check_chain_on_a_missing_or_blank_file_checks_nothing(key_pair, data_dir):
+    priv, pub, _ = key_pair
+    path = data_dir / "receipts.jsonl"
+    chain = ReceiptChain(path, priv, pub)
+    assert chain.check_chain().checked == 0
+    path.write_text("\n\n")
+    check = chain.check_chain()
+    assert check.valid
+    assert check.checked == 0
