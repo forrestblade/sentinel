@@ -5,9 +5,14 @@ import json
 import os
 import signal
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from aiohttp import web
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
 
 from sentinel.config import SentinelConfig, load_config
 from sentinel.crypto import load_private_key, load_public_key
@@ -15,13 +20,29 @@ from sentinel.fsm import SentinelFSM
 from sentinel.receipt import ReceiptChain
 
 
+@dataclass
+class ServerState:
+    """Everything the handlers share.
+
+    aiohttp freezes the application's mapping once the server starts, so the
+    values that change at run time (the active session and its receipt chain)
+    live on this object, which is stored in the app once, before start.
+    """
+
+    config: SentinelConfig
+    fsm: SentinelFSM
+    private_key: Ed25519PrivateKey
+    public_key: Ed25519PublicKey
+    chain: ReceiptChain
+    start_time: float = field(default_factory=time.time)
+    current_session: dict | None = None
+
+
+STATE = web.AppKey("sentinel_state", ServerState)
+
+
 def create_app(config: SentinelConfig) -> web.Application:
     """Create the sentinel aiohttp application."""
-    app = web.Application()
-    app["config"] = config
-    app["start_time"] = time.time()
-
-    # Initialize FSM
     data_dir = config.server.data_dir
     data_dir.mkdir(parents=True, exist_ok=True)
 
@@ -29,11 +50,14 @@ def create_app(config: SentinelConfig) -> web.Application:
     private_key = load_private_key(key_dir / "sentinel.key")
     public_key = load_public_key(key_dir / "sentinel.pub")
 
-    app["fsm"] = SentinelFSM(config.fsm, data_dir / "state.json")
-    app["private_key"] = private_key
-    app["public_key"] = public_key
-    app["current_session"] = None
-    app["chain"] = ReceiptChain(data_dir / "receipts.jsonl", private_key, public_key)
+    app = web.Application()
+    app[STATE] = ServerState(
+        config=config,
+        fsm=SentinelFSM(config.fsm, data_dir / "state.json"),
+        private_key=private_key,
+        public_key=public_key,
+        chain=ReceiptChain(data_dir / "receipts.jsonl", private_key, public_key),
+    )
 
     app.router.add_post("/session", handle_session)
     app.router.add_post("/session/end", handle_session_end)
@@ -53,15 +77,15 @@ def _session_slug(session_key: str) -> str:
     return f"{safe_name}-{digest}"
 
 
-def _switch_receipt_session(app: web.Application, session_key: str, metadata: dict) -> dict:
-    data_dir: Path = app["config"].server.data_dir
+def _switch_receipt_session(state: ServerState, session_key: str, metadata: dict) -> dict:
+    data_dir: Path = state.config.server.data_dir
     slug = _session_slug(session_key)
     session_dir = data_dir / "sessions" / slug
     session_dir.mkdir(parents=True, exist_ok=True)
 
     chain_path = session_dir / "receipts.jsonl"
-    app["chain"] = ReceiptChain(chain_path, app["private_key"], app["public_key"])
-    app["current_session"] = {
+    state.chain = ReceiptChain(chain_path, state.private_key, state.public_key)
+    state.current_session = {
         "id": slug,
         "key": session_key,
         "path": str(chain_path),
@@ -69,13 +93,13 @@ def _switch_receipt_session(app: web.Application, session_key: str, metadata: di
         "metadata": metadata,
     }
 
-    session_json = json.dumps(app["current_session"], separators=(",", ":"))
+    session_json = json.dumps(state.current_session, separators=(",", ":"))
     index_path = data_dir / "sessions.jsonl"
     with open(index_path, "a") as f:
         f.write(session_json + "\n")
     (data_dir / "current_session.json").write_text(session_json)
 
-    return app["current_session"]
+    return state.current_session
 
 
 async def handle_session(request: web.Request) -> web.Response:
@@ -89,11 +113,11 @@ async def handle_session(request: web.Request) -> web.Response:
     if not session_key:
         return web.json_response({"error": "Missing 'session_id' or 'session_file'"}, status=400)
 
-    session = _switch_receipt_session(request.app, str(session_key), body)
-    chain: ReceiptChain = request.app["chain"]
+    state = request.app[STATE]
+    session = _switch_receipt_session(state, str(session_key), body)
     return web.json_response({
         "session": session,
-        "chain_length": chain.length,
+        "chain_length": state.chain.length,
     })
 
 
@@ -104,7 +128,8 @@ async def handle_session_end(request: web.Request) -> web.Response:
     except json.JSONDecodeError:
         return web.json_response({"error": "Invalid JSON"}, status=400)
 
-    current = request.app.get("current_session")
+    state = request.app[STATE]
+    current = state.current_session
     if current is None:
         return web.json_response({"ended": False, "reason": "No active session"})
 
@@ -117,17 +142,17 @@ async def handle_session_end(request: web.Request) -> web.Response:
         "ended_at": time.time(),
         "end_metadata": body,
     }
-    data_dir: Path = request.app["config"].server.data_dir
+    data_dir: Path = state.config.server.data_dir
     session_json = json.dumps(ended, separators=(",", ":"))
     with open(data_dir / "sessions.jsonl", "a") as f:
         f.write(session_json + "\n")
     (data_dir / "current_session.json").write_text(session_json)
 
-    request.app["current_session"] = None
-    request.app["chain"] = ReceiptChain(
+    state.current_session = None
+    state.chain = ReceiptChain(
         data_dir / "receipts.jsonl",
-        request.app["private_key"],
-        request.app["public_key"],
+        state.private_key,
+        state.public_key,
     )
 
     return web.json_response({"ended": True, "session": ended})
@@ -135,8 +160,8 @@ async def handle_session_end(request: web.Request) -> web.Response:
 
 async def handle_gate(request: web.Request) -> web.Response:
     """Check FSM policy and allow or deny a tool call."""
-    fsm: SentinelFSM = request.app["fsm"]
-    chain: ReceiptChain = request.app["chain"]
+    fsm = request.app[STATE].fsm
+    chain = request.app[STATE].chain
 
     try:
         body = await request.json()
@@ -173,8 +198,8 @@ async def handle_gate(request: web.Request) -> web.Response:
 
 async def handle_receipt(request: web.Request) -> web.Response:
     """Create a receipt with tool output hash."""
-    fsm: SentinelFSM = request.app["fsm"]
-    chain: ReceiptChain = request.app["chain"]
+    fsm = request.app[STATE].fsm
+    chain = request.app[STATE].chain
 
     try:
         body = await request.json()
@@ -199,8 +224,8 @@ async def handle_receipt(request: web.Request) -> web.Response:
 
 async def handle_transition(request: web.Request) -> web.Response:
     """Manual state transition endpoint."""
-    fsm: SentinelFSM = request.app["fsm"]
-    chain: ReceiptChain = request.app["chain"]
+    fsm = request.app[STATE].fsm
+    chain = request.app[STATE].chain
 
     try:
         body = await request.json()
@@ -235,9 +260,10 @@ async def handle_transition(request: web.Request) -> web.Response:
 
 async def handle_state(request: web.Request) -> web.Response:
     """Return current FSM state."""
-    fsm: SentinelFSM = request.app["fsm"]
+    server = request.app[STATE]
+    fsm = server.fsm
     state = fsm.get_state()
-    state_config = request.app["config"].fsm.states[state.current]
+    state_config = server.config.fsm.states[state.current]
     return web.json_response({
         **state.to_dict(),
         "description": state_config.description,
@@ -248,12 +274,12 @@ async def handle_state(request: web.Request) -> web.Response:
 
 async def handle_health(request: web.Request) -> web.Response:
     """Health check endpoint."""
-    chain: ReceiptChain = request.app["chain"]
+    server = request.app[STATE]
     return web.json_response({
         "status": "ok",
-        "uptime": time.time() - request.app["start_time"],
-        "chain_length": chain.length,
-        "session": request.app.get("current_session"),
+        "uptime": time.time() - server.start_time,
+        "chain_length": server.chain.length,
+        "session": server.current_session,
     })
 
 
