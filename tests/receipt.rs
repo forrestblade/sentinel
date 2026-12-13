@@ -363,3 +363,34 @@ fn reopening_a_chain_at_max_seq_is_an_error() {
         .expect("a chain at the maximum seq must not open for appending");
     assert!(error.to_string().contains("receipt tail"), "{error}");
 }
+
+/// A write cut off inside a multi-byte character left the file invalid UTF-8,
+/// and the reader gave up on the whole file: audit listed nothing and verify
+/// could not say which line was bad.
+#[test]
+fn a_line_cut_inside_a_character_spoils_only_that_line() {
+    let (dir, private_key, public_key) = key_pair();
+    let path = dir.path().join("receipts.jsonl");
+    let mut chain = ReceiptChain::new(path.clone(), private_key, public_key).unwrap();
+    chain
+        .append("read", &json!({}), None, "idle", "gate_allow")
+        .unwrap();
+    chain
+        .append("lire", &json!({}), None, "\u{e9}tat", "gate_allow")
+        .unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let cut = bytes
+        .windows(2)
+        .position(|pair| pair == "\u{e9}".as_bytes())
+        .unwrap()
+        + 1;
+    std::fs::write(&path, &bytes[..cut]).unwrap();
+
+    let listed = chain.get_receipts(None, None, None, None);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].tool_name, "read");
+    let (valid, last, message) = chain.verify_chain();
+    assert!(!valid);
+    assert_eq!(last, 0);
+    assert!(message.starts_with("Line 1:"), "{message}");
+}

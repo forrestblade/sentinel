@@ -292,6 +292,26 @@ proptest! {
     }
 
 
+    /// Cutting the file anywhere (a crash in the middle of a write) gives a
+    /// broken chain unless the cut falls on a line boundary, and never a panic.
+    #[test]
+    fn truncated_chain_is_reported(entries in prop::collection::vec(entry(), 1..4), cut in any::<prop::sample::Index>()) {
+        let (_dir, path, _) = write_chain(&entries);
+        let text = fs::read(&path).unwrap();
+        let cut = cut.index(text.len() + 1);
+        let prefix = &text[..cut];
+        fs::write(&path, prefix).unwrap();
+
+        let at_boundary = cut == 0 || prefix.ends_with(b"\n") || text.get(cut) == Some(&b'\n');
+        let chain = open_chain_lenient(&path);
+        let (valid, _, message) = chain.verify_chain();
+        prop_assert_eq!(valid, at_boundary, "{}", message);
+        let complete = prefix.split(|byte| *byte == b'\n').filter(|line| {
+            serde_json::from_slice::<Receipt>(line).is_ok()
+        }).count();
+        prop_assert_eq!(chain.get_receipts(None, None, None, None).len(), complete);
+    }
+
     /// Garbage lines anywhere in the file: verify, audit and reopening the
     /// chain return results or errors, never panic.
     #[test]
