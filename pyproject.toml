@@ -25,6 +25,8 @@ packages = ["sentinel"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+# Any warning fails the run, so deprecations surface before they break.
+filterwarnings = ["error"]
 
 [project.scripts]
 sentinel = "sentinel.cli:cli"
