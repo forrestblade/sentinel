@@ -1,0 +1,41 @@
+# Shared FSM config for the cross-implementation parity tests.
+# Both harnesses (tests/test_parity.py and tests/parity.rs) load this file,
+# set server.data_dir to a fresh temp dir, and run tests/parity/scenarios.json
+# against the Python and the Rust server.
+server:
+  host: "127.0.0.1"
+  port: 9800
+
+fsm:
+  initial_state: "idle"
+
+  states:
+    idle:
+      description: "No active workflow"
+      allowed_tools: [".*"]
+    planning:
+      description: "Read-only exploration"
+      allowed_tools: ["read", "bash", "multi_tool_use\\.parallel"]
+    developing:
+      description: "Full tool access"
+      allowed_tools: [".*"]
+    testing:
+      description: "Test execution only"
+      allowed_tools: ["read", "bash", "multi_tool_use\\.parallel"]
+    docs:
+      description: "Alternation must be matched against the whole tool name"
+      allowed_tools: ["read|readme"]
+
+  transitions:
+    - { from: idle, to: planning, trigger: manual }
+    - { from: idle, to: developing, trigger: manual }
+    - { from: idle, to: docs, trigger: manual }
+    - { from: planning, to: developing, trigger: manual }
+    - from: developing
+      to: testing
+      trigger: bash
+      guards:
+        - field: command
+          pattern: "^(pnpm|npm)\\s+test"
+    - { from: testing, to: developing, trigger: manual }
+    - { from: "*", to: idle, trigger: manual }
