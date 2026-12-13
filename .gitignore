@@ -23,3 +23,6 @@ data/
 .vscode/
 *.swp
 *.swo
+
+# pi extension dev dependencies
+node_modules/
