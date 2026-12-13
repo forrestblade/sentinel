@@ -158,6 +158,8 @@ def test_invalid_regex_in_guard(tmp_path):
     b"fsm: {initial_state: a, states: {a: {}}, transitions: [{from: [a], to: a}]}",
     b"fsm: {initial_state: a, states: {a: {}}, transitions: [{from: a, to: a, guards: [x]}]}",
     b"fsm: {initial_state: a, states: {a: {}}, transitions: [{from: a, to: a, guards: [{field: f, pattern: 5}]}]}",
+    # expanduser raises RuntimeError for ~name when there is no such user
+    b"server: {data_dir: ~no-such-user-sentinel/data}\nfsm: {initial_state: a, states: {a: {}}}",
 ])
 def test_malformed_config_raises_config_error(tmp_path, text):
     config_file = tmp_path / "sentinel.yaml"

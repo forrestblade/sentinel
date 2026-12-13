@@ -2,6 +2,10 @@
 
 import pytest
 import yaml
+from hypothesis import settings
+
+# `pytest --hypothesis-profile=fuzz` runs every property test 20 times longer.
+settings.register_profile("fuzz", max_examples=2000)
 
 from sentinel.crypto import generate_keypair
 

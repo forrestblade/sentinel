@@ -121,7 +121,11 @@ def load_config(config_path: Path) -> SentinelConfig:
         raise ConfigError(f"server.port must be a number from 0 to 65535, got {port!r}")
     if not isinstance(data_dir, str):
         raise ConfigError("server.data_dir must be a string")
-    server = ServerConfig(host=host, port=port, data_dir=Path(data_dir).expanduser())
+    try:
+        expanded = Path(data_dir).expanduser()
+    except RuntimeError as e:  # ~name for a user that does not exist
+        raise ConfigError(f"server.data_dir {data_dir!r}: {e}") from e
+    server = ServerConfig(host=host, port=port, data_dir=expanded)
 
     fsm_raw = raw.get("fsm")
     if not fsm_raw:
