@@ -1,0 +1,94 @@
+# The pi extension
+
+`pi-extension/index.ts` connects [pi](https://pi.dev/) to a Sentinel server. It works with either server; it only speaks HTTP.
+
+## Install
+
+```bash
+mkdir -p ~/.pi/agent/extensions/sentinel
+cp pi-extension/index.ts ~/.pi/agent/extensions/sentinel/index.ts
+```
+
+Then start pi, or run `/reload` in a running session. To try it for one run without installing it, load the file directly:
+
+```bash
+pi -e ./pi-extension/index.ts
+```
+
+The extension imports only types from pi, so it needs no `npm install` to run. `npm ci` in `pi-extension/` is only for the typecheck.
+
+## What it does
+
+| pi event | Extension |
+|---|---|
+| `session_start` | If `/health` does not answer, starts `SENTINEL_COMMAND start` in the background and waits 0.8 s. Then `POST /session` with the session file as `session_id`, so the session gets its own receipt chain. |
+| `input`, `before_agent_start` | Guesses a state from the prompt text (table below). |
+| `agent_start` | `POST /transition` to the guessed state. |
+| `tool_call` | Guesses a state from the tool and its input, transitions to it, then `POST /gate`. A `deny` blocks the call and the reason goes back to the model as the tool result. |
+| `tool_result` | `POST /receipt` with the input and the result (`content`, `details`, `isError`). |
+| `agent_end` | `POST /transition` to `idle`. |
+| `session_shutdown` | `POST /session/end` when pi quits or switches session (new, resume, fork). |
+
+Every request fails open: if the server is down or answers with an error, the tool runs and pi shows one warning, "Sentinel off; fail-open". A transition to a state the config does not define fails the same quiet way and the state stays where it was.
+
+### State guesses
+
+From the prompt, first match wins:
+
+| Words in the prompt | State |
+|---|---|
+| push, publish, upload (with commit, branch, remote or origin), `git push` | `pushing` |
+| commit, committing | `committing` |
+| test, tests, pytest, `cargo test`, `npm test` | `testing` |
+| review, audit, inspect, investigate, analyse, look into | `reviewing` |
+| plan, design, approach, outline, "no code", "read-only", "don't edit" | `planning` |
+| read, show, open, find, search, grep, list, status, diff, log | `reading` |
+| write, edit, change, fix, add, remove, refactor, update, implement | `writing` |
+| anything else | `thinking` |
+
+From a tool call:
+
+| Tool call | State |
+|---|---|
+| `bash` running tests (`npm test`, `pytest`, `cargo test`, `go test`, ...) | `testing` |
+| `bash` starting with `git commit` | `committing` |
+| `bash` starting with `git push` | `pushing` |
+| `bash` starting with `ls`, `cat`, `find`, `rg`, `grep`, `git status`/`diff`/`log`/`show`/`branch`, ... | `reading` |
+| any other `bash` | `writing` |
+| `read`, `multi_tool_use.parallel` | `reading` |
+| `edit`, `write` | `writing` |
+| anything else | no transition |
+
+These ten states are the ones in `sentinel.yaml.example` and in the config the Rust `sentinel init` writes. The Python `sentinel init` writes a five-state config (`idle`, `planning`, `developing`, `testing`, `reviewing`), where most of these transitions fail and the state stays put.
+
+### What that means for gating
+
+The extension transitions before it asks `/gate`, so with the ten-state config every built-in tool is allowed: a `write` during `planning` first moves the FSM to `writing`, which allows everything. Gating still applies to tools the extension does not recognise (custom and MCP tools) and to transitions that fail. With the Python five-state config, a `write` while in `planning` is denied, because `writing` does not exist there. Both runs are below; whether the extension should change state on its own at all is an [open question](open-questions.md).
+
+## Commands
+
+- `/sentinel-state`: state, receipt count, uptime, allowed tools and transitions
+- `/sentinel-transition <state>`: move the FSM by hand
+- `/sentinel-ui <on|off|toggle|verbose|compact|refresh>`: the optional widget below the editor; the status line entry (`🛡 <state> · <n>r`) is always on
+
+## Environment variables
+
+- `SENTINEL_URL`: server address, default `http://127.0.0.1:9800`
+- `SENTINEL_COMMAND`: what auto-start runs, default `sentinel` from `PATH`. Set it to the Rust binary to auto-start that one.
+- `SENTINEL_CONFIG`: passed as `--config <path>` before `start`
+
+## Things to know
+
+- Auto-start waits 0.8 s once. The Rust server answers within about 0.1 s on an M3 Pro; the Python server took about 1.3 s there, so a pi session that auto-starts the Python server begins without a session chain and its first calls fail open. Start the Python server yourself first (`sentinel start --daemon`) to avoid that.
+- An auto-started server keeps running after pi exits. Stop it with `sentinel stop`.
+- Python and Rust both install a command named `sentinel`. Whichever comes first on `PATH` is the one auto-start runs, unless `SENTINEL_COMMAND` says otherwise.
+
+## Checked end to end
+
+On 2026-12-12 both servers ran under pi 1.10 with this extension loaded through `-e`, a throwaway agent directory, and a stand-in model on localhost that answers with one tool call:
+
+- Rust server auto-started, ten-state config, prompt "read the README", model calls `read`: session chain `transition → reading`, `gate_allow read`, `post_receipt read`, `transition → idle`, and the chain verified.
+- Python server started beforehand, five-state config, prompt "plan the approach, no code yet", model calls `write`: `transition → planning`, `gate_deny write`, `transition → idle`; the file was not written and the model got the deny reason as the tool result.
+- Rust server, ten-state config, same prompt and `write`: `transition → planning`, `transition → writing`, `gate_allow write`, `post_receipt write`; the file was written.
+
+Not checked: the interactive TUI (status line, widget and the three commands), and Windows.
