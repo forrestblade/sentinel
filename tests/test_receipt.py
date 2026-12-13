@@ -225,3 +225,34 @@ def test_bad_line_is_reported_not_raised(key_pair, data_dir, bad, position):
     else:
         with pytest.raises(ValueError, match="receipt tail"):
             ReceiptChain(path, priv, pub)
+
+
+def _chain_with_first_line(key_pair, data_dir, edit):
+    priv, pub, _ = key_pair
+    path = data_dir / "receipts.jsonl"
+    chain = ReceiptChain(path, priv, pub)
+    chain.append("read", {"a": 1}, None, "idle", "gate_allow")
+    chain.append("write", {"b": 2}, None, "idle", "gate_allow")
+    lines = path.read_text().splitlines()
+    lines[0] = edit(lines[0])
+    path.write_text("\n".join(lines) + "\n")
+    return chain
+
+
+@pytest.mark.parametrize("field", ["tool_name", "seq", "signature"])
+def test_duplicate_field_is_rejected(key_pair, data_dir, field):
+    """A planted duplicate of a receipt field must not verify (json.loads keeps
+    the last value, so the first could say anything); Rust rejects it too."""
+    planted = json.dumps({field: "rm_rf_everything"})[1:-1]
+    chain = _chain_with_first_line(key_pair, data_dir, lambda line: "{" + planted + "," + line[1:])
+    valid, last_seq, msg = chain.verify_chain()
+    assert not valid
+    assert last_seq == -1
+    assert msg == f"Line 0: invalid JSON: duplicate field '{field}'"
+    assert [r.seq for r in chain.get_receipts()] == [1]
+
+
+def test_duplicate_unknown_field_is_ignored(key_pair, data_dir):
+    """Unknown fields are ignored, repeated or not, as the Rust reader does."""
+    chain = _chain_with_first_line(key_pair, data_dir, lambda line: '{"x":1,"x":{"y":1,"y":2},' + line[1:])
+    assert chain.verify_chain() == (True, 1, "Chain valid")

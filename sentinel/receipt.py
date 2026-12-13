@@ -79,26 +79,49 @@ _FIELD_TYPES: dict[str, tuple[type, ...]] = {
 }
 
 
+class _Object(dict):
+    """A JSON object that remembers which keys appeared more than once."""
+
+    repeated: set[str]
+
+
+def _object_with_repeats(pairs: list[tuple[str, object]]) -> _Object:
+    obj = _Object()
+    obj.repeated = set()
+    for key, value in pairs:
+        if key in obj:
+            obj.repeated.add(key)
+        obj[key] = value
+    return obj
+
+
 def parse_receipt(line: str) -> Receipt:
     """Parse one chain line into a Receipt.
 
     Raises ValueError (JSONDecodeError for bad JSON) for anything that is not a
-    receipt: wrong JSON, missing fields or fields of the wrong type. Unknown
-    fields are ignored, as the Rust reader does.
+    receipt: wrong JSON, a receipt field given twice, missing fields or fields
+    of the wrong type. Unknown fields are ignored, repeated or not, as the Rust
+    reader does.
     """
     try:
-        data = json.loads(line)
+        data = json.loads(line, object_pairs_hook=_object_with_repeats)
     except RecursionError as e:
         raise ValueError("JSON nested too deeply") from e
     if not isinstance(data, dict):
         raise ValueError(f"expected a JSON object, got {type(data).__name__}")
+    for name in _FIELD_TYPES:
+        if name in data.repeated:
+            # json.loads would keep the last value, so the first could say
+            # anything and still verify.
+            raise ValueError(f"duplicate field '{name}'")
     fields = {}
     for name, types in _FIELD_TYPES.items():
         if name not in data:
             raise ValueError(f"missing field '{name}'")
         value = data[name]
         if isinstance(value, bool) or not isinstance(value, types):
-            raise ValueError(f"field '{name}' has the wrong type ({type(value).__name__})")
+            kind = "dict" if isinstance(value, dict) else type(value).__name__
+            raise ValueError(f"field '{name}' has the wrong type ({kind})")
         fields[name] = value
     return Receipt(**fields)
 

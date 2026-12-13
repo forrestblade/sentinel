@@ -394,3 +394,30 @@ fn a_line_cut_inside_a_character_spoils_only_that_line() {
     assert_eq!(last, 0);
     assert!(message.starts_with("Line 1:"), "{message}");
 }
+
+/// A receipt field given twice is refused; Python's reader does the same
+/// (tests/test_receipt.py). Unknown fields are ignored, repeated or not.
+#[test]
+fn a_repeated_receipt_field_is_refused_and_a_repeated_unknown_field_is_not() {
+    let (dir, private_key, public_key) = key_pair();
+    let path = dir.path().join("receipts.jsonl");
+    let mut chain = ReceiptChain::new(path.clone(), private_key, public_key).unwrap();
+    chain
+        .append("read", &json!({}), None, "idle", "gate_allow")
+        .unwrap();
+    let line = std::fs::read_to_string(&path).unwrap();
+
+    std::fs::write(&path, format!("{{\"x\":1,\"x\":2,{}", &line[1..])).unwrap();
+    assert_eq!(chain.verify_chain(), (true, 0, "Chain valid".to_string()));
+
+    std::fs::write(
+        &path,
+        format!("{{\"tool_name\":\"rm_rf_everything\",{}", &line[1..]),
+    )
+    .unwrap();
+    let (valid, last, message) = chain.verify_chain();
+    assert!(!valid);
+    assert_eq!(last, -1);
+    assert!(message.contains("duplicate field `tool_name`"), "{message}");
+    assert!(chain.get_receipts(None, None, None, None).is_empty());
+}
