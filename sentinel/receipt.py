@@ -22,6 +22,10 @@ from sentinel.uuid7 import uuid7
 GENESIS_SEED = "sentinel:genesis"
 
 
+class ChainError(ValueError):
+    """A chain file that cannot be opened for appending (its last line is not a receipt)."""
+
+
 @dataclass(frozen=True)
 class Receipt:
     id: str
@@ -136,7 +140,7 @@ class ReceiptChain:
             try:
                 last = parse_receipt(raw.decode("utf-8"))
             except ValueError as e:
-                raise ValueError(f"Failed to parse receipt tail: {e}") from e
+                raise ChainError(f"Failed to parse receipt tail: {e}") from e
             self._seq = last.seq + 1
             self._prev_hash = sha256_hex(last.canonical_bytes())
             return

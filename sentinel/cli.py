@@ -9,9 +9,9 @@ from pathlib import Path
 
 import click
 
-from sentinel.config import load_config
+from sentinel.config import ConfigError, load_config
 from sentinel.crypto import generate_keypair, load_private_key, load_public_key
-from sentinel.receipt import ReceiptChain
+from sentinel.receipt import ChainError, ReceiptChain
 
 DEFAULT_CONFIG_DIR = Path.home() / ".config" / "sentinel"
 DEFAULT_CONFIG_PATH = DEFAULT_CONFIG_DIR / "sentinel.yaml"
@@ -90,7 +90,19 @@ fsm:
 """
 
 
-@click.group()
+class _Group(click.Group):
+    """Prints a bad config or chain as its error message and exits 1, as the Rust CLI
+    does, instead of a traceback."""
+
+    def invoke(self, ctx: click.Context):
+        try:
+            return super().invoke(ctx)
+        except (ConfigError, ChainError) as e:
+            click.echo(str(e), err=True)
+            sys.exit(1)
+
+
+@click.group(cls=_Group)
 @click.option("--config", "config_path", type=click.Path(path_type=Path),
               default=DEFAULT_CONFIG_PATH, help="Path to sentinel.yaml")
 @click.pass_context
