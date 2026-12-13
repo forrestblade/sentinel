@@ -111,8 +111,37 @@ def test_cli_reports_tampered_chain(runs, clis, tmp_path, writer, verifier, kind
     assert output.startswith("CHAIN BROKEN at seq 1: Seq "), output
 
 
+@pytest.mark.parametrize("first,second", [("python", "rust"), ("rust", "python")])
+def test_server_takes_over_the_other_ones_data_dir(clis, tmp_path, first, second):
+    """One server writes receipts and state, the other continues the same chain."""
+    port = free_port()
+    config_path, data_dir = write_config(tmp_path, port)
+    assert run_cli(clis[first], config_path, "init", "--data-dir", str(data_dir)).returncode == 0
+
+    with running_server(clis[first], config_path, port) as proc:
+        STARTED_PIDS.append(proc.pid)
+        assert http(port, "POST", "/transition", {"to_state": "developing"})[0] == 200
+        assert http(port, "POST", "/gate", {"tool_name": "edit", "tool_input": {"path": "a"}})[0] == 200
+        assert http(port, "POST", "/gate", {"tool_name": "bash", "tool_input": {"command": "npm test"}})[1]["state"] == "testing"
+
+    with running_server(clis[second], config_path, port) as proc:
+        STARTED_PIDS.append(proc.pid)
+        status, state = http(port, "GET", "/state")
+        assert (status, state["current"], state["transition_count"]) == (200, "testing", 2)
+        status, body = http(port, "POST", "/gate", {"tool_name": "write", "tool_input": {}})
+        assert (status, body["decision"]) == (200, "deny")
+        status, body = http(port, "POST", "/receipt", {"tool_name": "read", "tool_input": {}, "tool_response": "x"})
+        assert (status, body["chain_length"]) == (200, 5)
+
+    for verifier in IMPLS:
+        result = run_cli(clis[verifier], config_path, "verify")
+        assert result.returncode == 0, f"{verifier}: {result.stdout}{result.stderr}"
+        assert result.stdout.strip() == "Chain valid: 5 receipts verified"
+
+
 def test_no_server_left_running(runs):
-    assert len(STARTED_PIDS) == len(IMPLS) * len(SCENARIOS)
+    """Runs last: every server process this module started has exited."""
+    assert len(STARTED_PIDS) >= len(IMPLS) * len(SCENARIOS)
     for pid in STARTED_PIDS:
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
