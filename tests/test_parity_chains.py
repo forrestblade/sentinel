@@ -9,6 +9,8 @@ The *-nonascii.jsonl chains pin a known format difference (see "Python and Rust"
 in the README): each verifies only with the implementation that wrote it.
 """
 
+import json
+
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -52,3 +54,17 @@ def test_tampered_chain_is_broken(tmp_path, name, kind):
     assert not valid
     assert last_seq == 0, message
     assert message.startswith("Seq "), message
+
+
+HASH_CASES = json.loads((PARITY_DIR / "hashes.json").read_text())["cases"]
+
+
+@pytest.mark.parametrize("case", HASH_CASES, ids=[c["input"] for c in HASH_CASES])
+def test_input_hash(tmp_path, case):
+    """The Python server hashes tool inputs to the values in tests/parity/hashes.json."""
+    private_key = Ed25519PrivateKey.generate()
+    chain = ReceiptChain(tmp_path / "r.jsonl", private_key, private_key.public_key())
+    receipt = chain.append("t", json.loads(case["input"]), json.loads(case["input"]), "idle", "e")
+    assert receipt.tool_input_hash == case["python"]
+    assert receipt.tool_output_hash == case["python"]
+    assert (case["python"] == case["rust"]) == ("why" not in case)

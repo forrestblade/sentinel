@@ -1,0 +1,91 @@
+{
+  "about": "sha256 of the canonical JSON each implementation hashes for tool_input and tool_output. input is JSON text, parsed by each side as it would parse a request body. Where python and rust differ, why says how; these are known differences, not test failures.",
+  "cases": [
+    {
+      "input": "{\"b\":1,\"a\":[1,2,{\"z\":null,\"y\":true}]}",
+      "python": "d6ae48f46655f67e859afc5c997311f8d21e10c126c66dddd2b6a5bc49dfe25e",
+      "rust": "d6ae48f46655f67e859afc5c997311f8d21e10c126c66dddd2b6a5bc49dfe25e"
+    },
+    {
+      "input": "{\"command\":\"npm test\",\"timeout\":30}",
+      "python": "257e576ffb428817e26859ee81399e416ab19a5e071ea3f4f7ecca2ce48d7dd1",
+      "rust": "257e576ffb428817e26859ee81399e416ab19a5e071ea3f4f7ecca2ce48d7dd1"
+    },
+    {
+      "input": "{\"x\":1.0}",
+      "python": "bf32f56236899e13ef54db875d136c6cbcc65244464829c54911aa9069b0ae25",
+      "rust": "bf32f56236899e13ef54db875d136c6cbcc65244464829c54911aa9069b0ae25"
+    },
+    {
+      "input": "{\"x\":0.1}",
+      "python": "2b018c1708c1cc2f4a8ed7f085c2cc748153117b173f7c076f7d5813bbb50f21",
+      "rust": "2b018c1708c1cc2f4a8ed7f085c2cc748153117b173f7c076f7d5813bbb50f21"
+    },
+    {
+      "input": "{\"x\":1e100}",
+      "python": "3de655f076912c635b1e2be2575bfda6f591cbebf72aa78c404167bc18583505",
+      "rust": "3de655f076912c635b1e2be2575bfda6f591cbebf72aa78c404167bc18583505"
+    },
+    {
+      "input": "{\"x\":1.5e-7}",
+      "python": "b2b48f10e811ab672fe5efe68bcc37d9369085d03c904aa832a88c186054fb3a",
+      "rust": "639fff593590f79965a6bc3cdbce8a9aabafbf3dec20eabf65611500cfd7d662",
+      "why": "Python writes the exponent with two digits (1.5e-07), Rust with one (1.5e-7)."
+    },
+    {
+      "input": "{\"x\":18446744073709551615}",
+      "python": "207895f66f4aae21568d39806dcd943674f5b149ed9db27e45a633e640ffd897",
+      "rust": "207895f66f4aae21568d39806dcd943674f5b149ed9db27e45a633e640ffd897"
+    },
+    {
+      "input": "{\"x\":18446744073709551616}",
+      "python": "b1231983c0dfb50b4b2cde99072280dabec45111ff67c632c3321a6e65093efc",
+      "rust": "50e4d1e55010f1b6f18483b19a927007035f613d8638cd31bb17c14c3455cf65",
+      "why": "Above the u64 range Python keeps the exact integer; Rust parses it as a float (1.8446744073709552e+19)."
+    },
+    {
+      "input": "{\"x\":-0.0}",
+      "python": "529436936b90ebdff10ece80ead76834aeae76aa1e44d6c334ac3ca3832a8fba",
+      "rust": "529436936b90ebdff10ece80ead76834aeae76aa1e44d6c334ac3ca3832a8fba"
+    },
+    {
+      "input": "{\"path\":\"café\"}",
+      "python": "cc3c694841007cff84d130ea20fffcd501d09bc3cb8f52198992b583a75d83e8",
+      "rust": "44a8e4f3b31d98feee365fd1cf4131d43f17dc934633598bf09680cc002645c0",
+      "why": "Python escapes non-ASCII as \\u00e9; Rust writes raw UTF-8."
+    },
+    {
+      "input": "{\"emoji\":\"😀\"}",
+      "python": "95214adac04561738c96eceaf332900a133fcbe1e1031a552a41b91e83d6092e",
+      "rust": "4525cb52c6a0122eacc150bacd11eb4a1d4615485ca8a5639c28d70f1c240193",
+      "why": "Python escapes as a UTF-16 surrogate pair; Rust writes raw UTF-8."
+    },
+    {
+      "input": "{\"del\":\"a\\u007fb\"}",
+      "python": "d9d25f0e1b07e993d8abd0ff7b97e240fe8a6285de957b2bf3397477121992cc",
+      "rust": "7dab693b0b6b9a319acbca9c32ff43edde435e4c46bc17aeeafba1b36f36e41f",
+      "why": "Python escapes DEL (U+007F); Rust writes the raw byte."
+    },
+    {
+      "input": "{\"ctl\":\"a\\u001fb\\n\\t\"}",
+      "python": "8581171b8b73d5dcda51ac5a7c64170c63124d530913620e89bc3e57d4f9bfc6",
+      "rust": "8581171b8b73d5dcda51ac5a7c64170c63124d530913620e89bc3e57d4f9bfc6"
+    },
+    {
+      "input": "{\"html\":\"<a href=\\\"x\\\">&</a>\"}",
+      "python": "f530516c01fa099b3647540b6a9d7b411cf7476a3278d86e463c9dc046de0707",
+      "rust": "f530516c01fa099b3647540b6a9d7b411cf7476a3278d86e463c9dc046de0707"
+    },
+    {
+      "input": "{\"slash\":\"a/b\"}",
+      "python": "460a2191dfd8b75e79eeeeffaca29d7fe375f343ad416f1a7923cd99b512f996",
+      "rust": "460a2191dfd8b75e79eeeeffaca29d7fe375f343ad416f1a7923cd99b512f996"
+    },
+    {
+      "input": "{\"é\":1,\"z\":2,\"a\":3}",
+      "python": "dce82b06649e6935545e950803cb4c5310a7114a98d27f950fa2ca691bbb5cef",
+      "rust": "fa7ddcf43923b2711f2f592f210e5ab9e4a54a3b2df09830d93f402391a33e4e",
+      "why": "Same key order (by code point), but the key is escaped by Python and raw in Rust."
+    }
+  ]
+}

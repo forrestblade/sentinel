@@ -353,3 +353,28 @@ fn tampered_chains_are_reported_broken() {
         }
     }
 }
+
+/// The Rust server hashes tool inputs to the values in tests/parity/hashes.json.
+/// Cases with a "why" are known differences from Python (see the README).
+#[test]
+fn input_hashes_match_the_shared_table() {
+    let text = fs::read_to_string(parity_dir().join("hashes.json")).unwrap();
+    let doc: Value = serde_json::from_str(&text).unwrap();
+    let dir = TempDir::new().unwrap();
+    let (private_key, public_key) = generate_keypair(&dir.path().join("keys")).unwrap();
+    let mut chain = ReceiptChain::new(dir.path().join("r.jsonl"), private_key, public_key).unwrap();
+    for case in doc["cases"].as_array().unwrap() {
+        let input = case["input"].as_str().unwrap();
+        let value: Value = serde_json::from_str(input).unwrap();
+        let receipt = chain
+            .append("t", &value, Some(&value), "idle", "e")
+            .unwrap();
+        assert_eq!(receipt.tool_input_hash, case["rust"], "{input}");
+        assert_eq!(receipt.tool_output_hash.as_deref(), case["rust"].as_str());
+        assert_eq!(
+            case["python"] == case["rust"],
+            case.get("why").is_none(),
+            "{input}"
+        );
+    }
+}
