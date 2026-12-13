@@ -253,7 +253,8 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("before_agent_start", async (event) => {
     // Re-check after input transforms/templates/skills so expanded context drives the state.
-    nextAgentState = inferStateFromText(event.prompt);
+    // Runs started by a custom message carry no prompt; keep the state from the last input.
+    if (event.messageType === "user") nextAgentState = inferStateFromText(event.prompt);
   });
 
   pi.on("agent_start", async (_event, ctx) => {
