@@ -224,9 +224,45 @@ fn stop(config_path: PathBuf) -> Result<(), String> {
         return Ok(());
     }
 
-    fs::remove_file(&pid_path).map_err(|error| error.to_string())?;
-    println!("Sentinel stopped.");
+    let pid = fs::read_to_string(&pid_path)
+        .map_err(|error| error.to_string())?
+        .trim()
+        .to_string();
+    let result = terminate_process(&pid);
+    if pid_path.exists() {
+        fs::remove_file(&pid_path).map_err(|error| error.to_string())?;
+    }
+    match result {
+        Ok(()) => println!("Sentinel stopped (PID {pid})."),
+        Err(_) => println!("Sentinel was not running (stale PID file)."),
+    }
     Ok(())
+}
+
+fn terminate_process(pid: &str) -> Result<(), String> {
+    let pid: u32 = pid
+        .parse()
+        .map_err(|_| format!("Invalid PID in PID file: {pid:?}"))?;
+    let pid = pid.to_string();
+    let mut command = if cfg!(windows) {
+        let mut command = std::process::Command::new("taskkill");
+        command.args(["/PID", pid.as_str(), "/T", "/F"]);
+        command
+    } else {
+        let mut command = std::process::Command::new("kill");
+        command.args(["-TERM", pid.as_str()]);
+        command
+    };
+    let status = command
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|error| error.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("Could not terminate PID {pid}"))
+    }
 }
 
 fn status(config_path: PathBuf) -> Result<(), String> {

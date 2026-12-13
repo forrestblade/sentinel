@@ -285,6 +285,74 @@ fn stop_without_pid_reports_not_running() {
 }
 
 #[test]
+fn stop_with_stale_pid_reports_not_running_and_removes_pid_file() {
+    let dir = TempDir::new().unwrap();
+    let config_path = write_config(&dir);
+    let config = load_config(&config_path).unwrap();
+    let data_dir = std::path::PathBuf::from(&config.server.data_dir);
+    fs::create_dir_all(&data_dir).unwrap();
+    let pid_path = data_dir.join("sentinel.pid");
+    // Above the PID limit on Linux, macOS and Windows, so no process has it.
+    fs::write(&pid_path, "99999999").unwrap();
+
+    bin()
+        .args(["--config", config_path.to_str().unwrap(), "stop"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("stale PID file"));
+    assert!(!pid_path.exists());
+}
+
+#[test]
+fn stop_terminates_running_server() {
+    let dir = TempDir::new().unwrap();
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = std_listener.local_addr().unwrap().port();
+    drop(std_listener);
+
+    let config_path = write_config_with_port(&dir, port);
+    let config = load_config(&config_path).unwrap();
+    let data_dir = std::path::PathBuf::from(&config.server.data_dir);
+    fs::create_dir_all(&data_dir).unwrap();
+    generate_keypair(&data_dir.join("keys")).unwrap();
+
+    let exe = assert_cmd::cargo::cargo_bin("sentinel");
+    let mut child = std::process::Command::new(exe)
+        .args(["--config", config_path.to_str().unwrap(), "start"])
+        .spawn()
+        .unwrap();
+
+    let pid_path = data_dir.join("sentinel.pid");
+    for _ in 0..50 {
+        if pid_path.exists() && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+
+    bin()
+        .args(["--config", config_path.to_str().unwrap(), "stop"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Sentinel stopped"));
+
+    let mut exited = false;
+    for _ in 0..50 {
+        if child.try_wait().unwrap().is_some() {
+            exited = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if !exited {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    assert!(exited, "server process still running after `sentinel stop`");
+    assert!(!pid_path.exists());
+}
+
+#[test]
 fn transition_posts_to_running_server() {
     let dir = TempDir::new().unwrap();
     let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
