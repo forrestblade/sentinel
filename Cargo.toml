@@ -21,5 +21,6 @@ uuid = { version = "1.23", features = ["v7"] }
 [dev-dependencies]
 assert_cmd = "2.0"
 predicates = "3.1"
+proptest = "1"
 tempfile = "3.23"
 tower = { version = "0.5", features = ["util"] }
