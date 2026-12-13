@@ -306,3 +306,17 @@ fn output_hash_none_for_gate_events() {
 
     assert!(receipt.tool_output_hash.is_none());
 }
+
+/// Python writes time.time() at full precision. Without serde_json's
+/// float_roundtrip feature this value parsed one ULP off, the canonical bytes
+/// changed, and the Rust verifier rejected a genuine Python receipt.
+#[test]
+fn python_timestamps_round_trip_exactly() {
+    let line = r#"{"id":"01a26d69-78c6-705d-a1bc-29b770751d27","seq":0,"timestamp":1797131958.4709241,"tool_name":"read","tool_input_hash":"f2dbe1e618e68e3ffec6c4c0164076cb7328e5f2d0a8cf5b2882d5b06ee9a689","tool_output_hash":null,"state":"idle","prev_hash":"64b07641fa675200384827cd65d9d7e5081e0fa73d2a6c002ecf2baa01b15970","event":"gate_allow","signature":""}"#;
+    let receipt: Receipt = serde_json::from_str(line).unwrap();
+    let canonical = String::from_utf8(receipt.canonical_bytes()).unwrap();
+    assert!(
+        canonical.contains(r#""timestamp":1797131958.4709241,"#),
+        "{canonical}"
+    );
+}
