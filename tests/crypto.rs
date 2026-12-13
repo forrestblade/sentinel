@@ -102,3 +102,16 @@ fn sha256_deterministic() {
 fn sha256_different_inputs() {
     assert_ne!(sha256_hex(b"a"), sha256_hex(b"b"));
 }
+
+#[cfg(unix)]
+#[test]
+fn private_key_is_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    generate_keypair(dir.path()).unwrap();
+    let mode = std::fs::metadata(dir.path().join("sentinel.key"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
