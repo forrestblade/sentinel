@@ -231,6 +231,20 @@ fn start_missing_config_exits_nonzero() {
         .stderr(predicate::str::contains("Config not found"));
 }
 
+/// Polls `ready` every 100 ms for up to 30 s. Generous, because a slow or
+/// emulated runner can take seconds to start the server; a healthy one is
+/// ready on the first tries and the wait ends there.
+fn wait_until(mut ready: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        if ready() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
+}
+
 #[test]
 fn start_serves_health_endpoint() {
     let dir = TempDir::new().unwrap();
@@ -251,21 +265,20 @@ fn start_serves_health_endpoint() {
         .unwrap();
 
     let mut response = String::new();
-    for _ in 0..50 {
-        if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
-            stream
-                .set_read_timeout(Some(std::time::Duration::from_secs(1)))
-                .unwrap();
-            stream
-                .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-                .unwrap();
-            let _ = stream.read_to_string(&mut response);
-            if response.contains("\"status\":\"ok\"") {
-                break;
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+    wait_until(|| {
+        response.clear();
+        let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+            return false;
+        };
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        stream
+            .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let _ = stream.read_to_string(&mut response);
+        response.contains("\"status\":\"ok\"")
+    });
 
     let _ = child.kill();
     let _ = child.wait();
@@ -323,12 +336,7 @@ fn stop_terminates_running_server() {
         .unwrap();
 
     let pid_path = data_dir.join("sentinel.pid");
-    for _ in 0..50 {
-        if pid_path.exists() && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+    wait_until(|| pid_path.exists() && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
 
     bin()
         .args(["--config", config_path.to_str().unwrap(), "stop"])
@@ -336,14 +344,7 @@ fn stop_terminates_running_server() {
         .success()
         .stdout(predicate::str::contains("Sentinel stopped"));
 
-    let mut exited = false;
-    for _ in 0..50 {
-        if child.try_wait().unwrap().is_some() {
-            exited = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+    let exited = wait_until(|| child.try_wait().unwrap().is_some());
     if !exited {
         let _ = child.kill();
         let _ = child.wait();
