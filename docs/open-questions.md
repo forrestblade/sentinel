@@ -53,3 +53,22 @@ The extension guesses a state from the prompt and from each tool call and transi
 ## 8. One example config or two?
 
 The Python `init` writes five states, the Rust `init` and `sentinel.yaml.example` ten, and the pi extension expects the ten. Picking one for both would remove a whole class of surprises.
+
+## 9. State guesses that are probably wrong
+
+The pi extension's guesses are plain regexes ([tables](pi-extension.md#state-guesses)); the tests pin these as they are:
+
+- Negation is ignored: "don't push, just commit" guesses `pushing`.
+- "read" anywhere outranks every write verb: "read the spec and implement it" guesses `reading`.
+- `git commit` and `git push` count only at the start of a bash command, so `cd repo && git commit` guesses `writing`.
+- A read-only first word hides the rest: `echo x > f`, `find . -delete` and `git branch -D old` guess `reading`.
+
+With the ten-state config this changes only the label on receipts ([question 6](#6-should-the-pi-extension-change-state-on-its-own)). If transitions ever gate for real, these would let writes through under a read-only label. Options: tighten the regexes (parse `&&`, `;`, `|` and redirects), or drop bash-based guesses and leave bash in the state the prompt set.
+
+## 10. How long should the extension wait for the server?
+
+Each request now gives up after `SENTINEL_TIMEOUT_MS`, 3000 ms by default, and the tool runs ungated. A local server answers in milliseconds, so 3 s only matters when something is wrong; a shorter default fails open sooner, a longer one tolerates a slow disk.
+
+## 11. `init --data-dir` does not write the data dir into a new config
+
+Both CLIs write the example config with `data_dir: "~/.config/sentinel/data"` and put the keys under `--data-dir`. With a new config and a different `--data-dir`, `start` then looks for keys in the default place and fails (and the Python server creates the empty default directory before failing). Writing the given `--data-dir` into a newly created config would fix it; the parity tests work around it by writing their own config first.

@@ -15,7 +15,7 @@ Then start pi, or run `/reload` in a running session. To try it for one run with
 pi -e ./pi-extension/index.ts
 ```
 
-The extension imports only types from pi, so it needs no `npm install` to run. `npm ci` in `pi-extension/` is only for the typecheck.
+The extension imports only types from pi, so it needs no `npm install` to run. `npm ci` in `pi-extension/` is only for the typecheck and the tests.
 
 ## What it does
 
@@ -29,7 +29,7 @@ The extension imports only types from pi, so it needs no `npm install` to run. `
 | `agent_end` | `POST /transition` to `idle`. |
 | `session_shutdown` | `POST /session/end` when pi quits or switches session (new, resume, fork). |
 
-Every request fails open: if the server is down or answers with an error, the tool runs and pi shows one warning, "Sentinel off; fail-open". A transition to a state the config does not define fails the same quiet way and the state stays where it was.
+Every request fails open: if the server is down, answers with an error or with something that is not JSON, or does not answer within `SENTINEL_TIMEOUT_MS`, the tool runs and pi shows one warning, "Sentinel off; fail-open". If auto-start cannot run `SENTINEL_COMMAND` at all (not installed), the warning says so and the extension stops waiting at once. A transition to a state the config does not define fails the same quiet way and the state stays where it was.
 
 ### State guesses
 
@@ -76,6 +76,7 @@ The extension transitions before it asks `/gate`, so with the ten-state config e
 - `SENTINEL_URL`: server address, default `http://127.0.0.1:9800`
 - `SENTINEL_COMMAND`: what auto-start runs, default `sentinel` from `PATH`. Set it to the Rust binary to auto-start that one.
 - `SENTINEL_CONFIG`: passed as `--config <path>` before `start`
+- `SENTINEL_TIMEOUT_MS`: how long each request to the server may take before the extension gives up and fails open, default 3000
 
 ## Things to know
 
@@ -93,3 +94,16 @@ On 2026-12-12 both servers ran under pi 1.10 with this extension loaded through 
 - Rust server, ten-state config, same prompt and `write`: `transition → planning`, `transition → writing`, `gate_allow write`, `post_receipt write`; the file was written.
 
 Not checked: the interactive TUI (status line, widget and the three commands), and Windows.
+
+## Tests
+
+```bash
+cd pi-extension
+npm ci
+npm test            # node --test, straight from TypeScript (Node 22.18 or newer)
+npm run typecheck
+```
+
+`test/infer.test.ts` covers the two state-guess tables above, including the order rules are tried in. A few cases are pinned as they are, not as anyone wants them ([open questions](open-questions.md#9-state-guesses-that-are-probably-wrong)). `test/extension.test.ts`, `test/autostart.test.ts` and `test/timeout.test.ts` load the extension into a fake pi with a fake `fetch` and check gating, the order of transition and gate, and every fail-open path: unreachable server, 500, non-JSON, failed transition, missing decision, dead server at receipt, agent start and end and shutdown, a `sentinel` command that does not exist, and a server that never answers.
+
+Before 2026-12-13 those last two were not fail-open: a missing command crashed with an unhandled `spawn ... ENOENT`, and a hung server held every tool call forever.

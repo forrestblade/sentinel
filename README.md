@@ -137,15 +137,16 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-pi extension typecheck (Node 22.19 or newer):
+pi extension typecheck and tests (Node 22.19 or newer):
 
 ```bash
 cd pi-extension
 npm ci
 npm run typecheck
+npm test
 ```
 
-`pytest` includes `tests/test_parity_live.py`, which runs both servers side by side. It uses `SENTINEL_RUST_BIN` if set, otherwise builds `target/debug/sentinel` with `cargo`, and is skipped when neither is available. CI (`.github/workflows/ci.yml`) runs the Rust checks on Ubuntu and macOS, pytest on Python 3.12 and 3.13 with the Rust binary built, and the extension typecheck.
+pytest treats every warning as an error (`filterwarnings` in `pyproject.toml`). It includes `tests/test_parity_live.py`, which runs both servers side by side. It uses `SENTINEL_RUST_BIN` if set, otherwise builds `target/debug/sentinel` with `cargo`, and is skipped when neither is available. CI (`.github/workflows/ci.yml`) runs the Rust checks on Ubuntu and macOS, pytest on Python 3.12 and 3.13 with the Rust binary built, and the extension typecheck and tests.
 
 ## Design notes
 
