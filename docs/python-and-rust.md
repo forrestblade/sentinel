@@ -1,0 +1,44 @@
+# Python and Rust
+
+Sentinel has two implementations of the same server and CLI:
+
+| | Python | Rust |
+|---|---|---|
+| Code | `sentinel/` | `src/` |
+| HTTP | aiohttp | axum on tokio |
+| Crypto | `cryptography` | `ed25519-dalek`, `sha2` |
+| Install | `pip install -e .` | `cargo build --release` or `cargo install --path .` |
+| `sentinel start` | foreground, or `--daemon` for background | foreground only |
+| Config `sentinel init` writes | five states | ten states (same as `sentinel.yaml.example`) |
+| Server ready after start (M3 Pro) | about 1.3 s | about 0.1 s |
+
+Neither is marked as the main one yet; see [open questions](open-questions.md). The Python side came first and is what `pip install` and the pi extension's default `SENTINEL_COMMAND` run when it is first on `PATH`.
+
+## What they share
+
+- The HTTP routes, request bodies and response fields ([HTTP API](../README.md#http-api)).
+- `sentinel.yaml` (default `~/.config/sentinel/sentinel.yaml`) and the data directory layout ([receipts](receipts.md#where-receipts-go)).
+- The key files: PKCS#8 and SPKI PEM, private key written 0600.
+- The subcommands and their options, except `start --daemon`.
+- The receipt format for ASCII text. Each `sentinel verify` accepts chains the other wrote, and each server can take over a data directory the other wrote: it reads `state.json` and appends to the same chain.
+
+## Parity tests
+
+`tests/parity/` holds fixtures both test suites read:
+
+- `sentinel.yaml` and `scenarios.json`: seven request scenarios (gating, guarded auto-transitions, allowlist matching, `/receipt`, per-session logs, bad requests) with the expected responses and receipt chains. `tests/test_parity.py` runs them against the Python server and `tests/parity.rs` against the Rust server, both in-process.
+- `chains/`: chains written by each server with one throwaway key (`tests/make_parity_chains.py` regenerates them; only the public key is kept). Each suite verifies both and checks that four edits (a changed tool name, a changed hash, a deleted receipt, two swapped receipts) are reported as a broken chain.
+- `hashes.json`: the input hash each side stores for 16 inputs, including the ones where they differ.
+
+`tests/test_parity_live.py` starts both servers as real processes, each set up by its own `sentinel init`, replays the scenarios over HTTP and runs both `sentinel verify` commands on every chain either server wrote, plus the tampered copies. It needs the Rust binary (`SENTINEL_RUST_BIN`, or `cargo` on `PATH` to build it) and is skipped without one.
+
+## Where they differ
+
+These differences are pinned by the tests above, so a change on either side shows up. None of them has been decided; they are listed in [open questions](open-questions.md).
+
+- **Non-ASCII text in a receipt.** Python serialises the canonical form with `\uXXXX` escapes for every character outside ASCII and for DEL (U+007F); Rust writes those characters as raw UTF-8. A receipt whose `tool_name` or `state` contains such a character is signed over different bytes, so it verifies only with the implementation that wrote it (`tests/parity/chains/*-nonascii.jsonl`). The same rule changes `tool_input_hash` and `tool_output_hash` for inputs and outputs containing such characters; that does not break verification, but the same call gets a different hash from each server.
+- **Numbers in tool inputs and outputs.** Python writes small exponents with two digits (`1.5e-07`) and Rust with one (`1.5e-7`), and integers above the u64 range stay exact in Python but become floats in Rust. Only the stored hashes differ (`tests/parity/hashes.json`).
+- **Timestamps.** Python stores `time.time()` at full precision; Rust rounds to milliseconds. Both verify either.
+- **Text, not format.** The deny reason lists the allowed patterns as a Python list in Python (`['read', 'bash']`) and as a Rust debug list in Rust (`["read", "bash"]`). A guard on a non-string input field compares against `str(value)` in Python (`True`, `None`) and against JSON in Rust (`true`, `null`). Patterns use Python's `re` in one and Rust's `regex` in the other: lookaround and backreferences load in Python and fail config loading in Rust.
+- **`sentinel init` writes a different example config**: five states in Python, ten (adding thinking, reading, writing, committing, pushing) in Rust. The pi extension expects the ten ([details](pi-extension.md#what-that-means-for-gating)).
+- **`sentinel status`** in Python checks whether the PID in `sentinel.pid` is alive and says "running" or "not running (stale PID)"; Rust prints "running/stale PID" whenever the file exists.
