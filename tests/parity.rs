@@ -248,3 +248,108 @@ async fn every_shared_scenario_passes() {
         run_scenario(scenario).await;
     }
 }
+
+// --- Committed chains (tests/parity/chains/) --------------------------------
+//
+// python.jsonl was written by the Python server and rust.jsonl by the Rust
+// server, with the same key and requests (tests/make_parity_chains.py).
+// tests/test_parity_chains.py runs the same checks with the Python verifier.
+
+const TAMPER_KINDS: [&str; 4] = [
+    "edit_tool_name",
+    "edit_input_hash",
+    "delete_receipt",
+    "swap_receipts",
+];
+
+fn chains_dir() -> PathBuf {
+    parity_dir().join("chains")
+}
+
+fn chain_lines(path: &Path) -> Vec<String> {
+    fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Same edits as `tamper` in tests/parity_support.py; receipt 1 is the one touched.
+fn tamper(lines: &[String], kind: &str) -> Vec<String> {
+    assert!(lines.len() >= 3, "tampering needs at least three receipts");
+    let mut lines = lines.to_vec();
+    match kind {
+        "edit_tool_name" | "edit_input_hash" => {
+            let mut receipt: Value = serde_json::from_str(&lines[1]).unwrap();
+            if kind == "edit_tool_name" {
+                let name = if receipt["tool_name"] == "rm" {
+                    "ls"
+                } else {
+                    "rm"
+                };
+                receipt["tool_name"] = Value::String(name.to_string());
+            } else {
+                receipt["tool_input_hash"] = Value::String("0".repeat(64));
+            }
+            lines[1] = receipt.to_string();
+        }
+        "delete_receipt" => {
+            lines.remove(1);
+        }
+        "swap_receipts" => lines.swap(1, 2),
+        _ => panic!("unknown tamper kind {kind}"),
+    }
+    lines
+}
+
+/// Verification only needs the public key; the private key passed here is a throwaway.
+fn verify_with_rust(path: &Path) -> (bool, i64, String) {
+    let public_key = load_public_key(&chains_dir().join("sentinel.pub")).unwrap();
+    let throwaway = TempDir::new().unwrap();
+    let (private_key, _) = generate_keypair(throwaway.path()).unwrap();
+    ReceiptChain::new(path.to_path_buf(), private_key, public_key)
+        .unwrap()
+        .verify_chain()
+}
+
+#[test]
+fn chains_from_both_implementations_verify() {
+    for name in ["python.jsonl", "rust.jsonl"] {
+        let path = chains_dir().join(name);
+        let (valid, last_seq, message) = verify_with_rust(&path);
+        assert!(valid, "{name}: {message}");
+        assert_eq!(last_seq as usize, chain_lines(&path).len() - 1, "{name}");
+    }
+}
+
+/// Known format difference, documented under "Python and Rust" in the README:
+/// Python signs non-ASCII characters as \uXXXX escapes, Rust signs raw UTF-8,
+/// so a non-ASCII receipt verifies only with the implementation that wrote it.
+/// If this starts failing, the formats were aligned: update the README too.
+#[test]
+fn non_ascii_chains_verify_only_where_written() {
+    let (valid, _, message) = verify_with_rust(&chains_dir().join("rust-nonascii.jsonl"));
+    assert!(valid, "rust-nonascii.jsonl: {message}");
+
+    let (valid, last_seq, message) = verify_with_rust(&chains_dir().join("python-nonascii.jsonl"));
+    assert!(!valid);
+    assert_eq!(last_seq, -1);
+    assert_eq!(message, "Seq 0: invalid signature");
+}
+
+#[test]
+fn tampered_chains_are_reported_broken() {
+    let dir = TempDir::new().unwrap();
+    for name in ["python.jsonl", "rust.jsonl"] {
+        let lines = chain_lines(&chains_dir().join(name));
+        for kind in TAMPER_KINDS {
+            let path = dir.path().join(format!("{kind}-{name}"));
+            fs::write(&path, tamper(&lines, kind).join("\n") + "\n").unwrap();
+            let (valid, last_seq, message) = verify_with_rust(&path);
+            assert!(!valid, "{name} {kind}: still valid");
+            assert_eq!(last_seq, 0, "{name} {kind}: {message}");
+            assert!(message.starts_with("Seq "), "{name} {kind}: {message}");
+        }
+    }
+}
