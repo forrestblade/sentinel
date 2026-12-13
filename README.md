@@ -1,5 +1,7 @@
 # Sentinel
 
+[![CI](https://github.com/forrestblade/sentinel/actions/workflows/ci.yml/badge.svg)](https://github.com/forrestblade/sentinel/actions/workflows/ci.yml)
+
 State-based tool gating and cryptographic receipt system for [pi](https://pi.dev/).
 
 Sentinel keeps tool policy enforcement outside the model's prompt/context. It gates pi tool calls with deterministic Python code, then records tamper-evident receipts for the calls that run.
@@ -62,12 +64,7 @@ sentinel start --daemon
 sentinel status
 ```
 
-For development:
-
-```bash
-pip install -e ".[dev]"
-pytest tests/ -v
-```
+For development, see [Development and tests](#development-and-tests).
 
 ## Configuration
 
@@ -171,6 +168,47 @@ sentinel audit --tool bash         # Filter by tool
 sentinel audit --state developing  # Filter by state
 sentinel audit --event gate_allow  # Filter by event
 ```
+
+## Rust port
+
+The repo holds a second implementation of the server and CLI in Rust (`src/`, axum and tokio, ed25519-dalek). It exposes the same HTTP routes, reads the same `sentinel.yaml` (default `~/.config/sentinel/sentinel.yaml`) and has the same subcommands as the Python CLI, except that `start` runs in the foreground (no `--daemon`).
+
+Requirements: a Rust toolchain via [rustup](https://rustup.rs/). `rust-toolchain.toml` selects stable with rustfmt and clippy.
+
+```bash
+cargo build --release
+./target/release/sentinel init
+./target/release/sentinel start
+```
+
+Or install it as `sentinel` on your PATH with `cargo install --path .`. To have the pi extension auto-start the Rust binary instead of the Python one, point `SENTINEL_COMMAND` at it.
+
+## Development and tests
+
+Python server (3.12 or newer):
+
+```bash
+pip install -e ".[dev]"
+pytest
+```
+
+Rust port:
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+pi extension typecheck (Node 22.19 or newer):
+
+```bash
+cd pi-extension
+npm ci
+npm run typecheck
+```
+
+CI (`.github/workflows/ci.yml`) runs all three: the Rust checks on Ubuntu and macOS, pytest on Python 3.12 and 3.13, and the extension typecheck.
 
 ## HTTP API
 
