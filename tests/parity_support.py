@@ -157,7 +157,7 @@ def python_cli() -> list[str]:
 
 
 def find_rust_cli() -> list[str] | None:
-    """The Rust binary: $SENTINEL_RUST_BIN, else build target/debug/sentinel with cargo."""
+    """The Rust binary: $SENTINEL_RUST_BIN, else build it with cargo (honours $CARGO_TARGET_DIR)."""
     explicit = os.environ.get("SENTINEL_RUST_BIN")
     if explicit:
         return [str((REPO_ROOT / explicit).resolve())]
@@ -167,7 +167,8 @@ def find_rust_cli() -> list[str] | None:
         ["cargo", "build", "--quiet", "--locked", "--bin", "sentinel"],
         cwd=REPO_ROOT, check=True, timeout=900,
     )
-    binary = REPO_ROOT / "target" / "debug" / ("sentinel.exe" if os.name == "nt" else "sentinel")
+    target_dir = REPO_ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
+    binary = target_dir / "debug" / ("sentinel.exe" if os.name == "nt" else "sentinel")
     return [str(binary)]
 
 
