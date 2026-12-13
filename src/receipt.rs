@@ -172,8 +172,8 @@ impl ReceiptChain {
                     format!(
                         "Seq {}: hash chain broken. Expected prev_hash={}..., got {}...",
                         receipt.seq,
-                        &expected_prev[..expected_prev.len().min(16)],
-                        &receipt.prev_hash[..receipt.prev_hash.len().min(16)]
+                        first_chars(&expected_prev, 16),
+                        first_chars(&receipt.prev_hash, 16)
                     ),
                 );
             }
@@ -237,6 +237,12 @@ impl ReceiptChain {
         self.prev_hash = sha256_hex(&last.canonical_bytes());
         Ok(())
     }
+}
+
+/// The first `count` characters of `text`, as Python's `text[:count]` gives them.
+/// Slicing by bytes would panic inside a multi-byte character.
+fn first_chars(text: &str, count: usize) -> String {
+    text.chars().take(count).collect()
 }
 
 fn canonical_json(value: &Value) -> Result<Vec<u8>, ReceiptError> {

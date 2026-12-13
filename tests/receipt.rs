@@ -320,3 +320,27 @@ fn python_timestamps_round_trip_exactly() {
         "{canonical}"
     );
 }
+
+/// A damaged line whose prev_hash has a multi-byte character across byte 16
+/// used to panic while the error message was built ("byte index 16 is not a
+/// char boundary"), so `sentinel verify` crashed instead of reporting it.
+#[test]
+fn verify_reports_non_ascii_prev_hash_without_panicking() {
+    let (dir, private_key, public_key) = key_pair();
+    let path = dir.path().join("receipts.jsonl");
+    let line = json!({
+        "id": "x", "seq": 0, "timestamp": 0.0, "tool_name": "read",
+        "tool_input_hash": "", "tool_output_hash": null, "state": "idle",
+        "prev_hash": "0123456789abcde\u{e9}f", "event": "gate_allow", "signature": "",
+    });
+    std::fs::write(&path, format!("{line}\n")).unwrap();
+    let chain = ReceiptChain::new(path, private_key, public_key).unwrap();
+
+    let (valid, last, message) = chain.verify_chain();
+    assert!(!valid);
+    assert_eq!(last, -1);
+    assert!(
+        message.contains("got 0123456789abcde\u{e9}..."),
+        "{message}"
+    );
+}
