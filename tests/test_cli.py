@@ -133,3 +133,57 @@ def test_verify_counts_receipts_checked_not_last_seq(tmp_path):
     result = _run("--config", str(config), "verify")
     assert result.exit_code == 0, result.output
     assert result.output == "Chain valid: 2 receipts verified\n"
+
+
+def _free_port() -> int:
+    import socket
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _initialised_on(tmp_path, port):
+    config, data = _initialised(tmp_path)
+    config.write_text(
+        f"server: {{port: {port}, data_dir: '{data}'}}\n"
+        "fsm: {initial_state: a, states: {a: {}}}\n"
+    )
+    return config, data
+
+
+# The CLI drops its Popen of the still-running server on purpose; in a real
+# run the process ends there, under pytest the GC reports it.
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
+def test_daemon_start_returns_once_the_server_answers(tmp_path):
+    import urllib.request
+
+    port = _free_port()
+    config, data = _initialised_on(tmp_path, port)
+    result = _run("--config", str(config), "start", "--daemon")
+    try:
+        assert result.exit_code == 0, result.output
+        assert "Sentinel started in background (PID " in result.output
+        # The README runs `sentinel status` right after; it must see the server.
+        status = _run("--config", str(config), "status")
+        assert "Server: running (PID " in status.output, status.output
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"http://127.0.0.1:{port}/health", timeout=2) as response:
+            assert response.status == 200
+    finally:
+        assert _run("--config", str(config), "stop").exit_code == 0
+    assert not (data / "sentinel.pid").exists()
+
+
+def test_daemon_start_reports_a_server_that_exits(tmp_path):
+    import socket
+
+    port = _free_port()
+    config, data = _initialised_on(tmp_path, port)
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", port))
+        taken.listen()
+        result = _run("--config", str(config), "start", "--daemon")
+    _assert_message(result, "Sentinel exited during start (exit code 1)")
+    assert "without --daemon" in result.output
+    assert not (data / "sentinel.pid").exists()

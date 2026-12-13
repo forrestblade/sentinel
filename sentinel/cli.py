@@ -35,6 +35,35 @@ def _is_process_running(pid: int) -> bool:
         return False
 
 
+DAEMON_START_TIMEOUT = 15.0
+
+
+def _wait_for_daemon(proc: subprocess.Popen, host: str, port: int, timeout: float) -> bool:
+    """Wait until the background server answers /health. False if it exits first
+    (port taken, bad keys) or does not answer within timeout seconds."""
+    import time
+    import urllib.request
+
+    if host in ("0.0.0.0", "::", ""):
+        host = "127.0.0.1"
+    url = f"http://{'[' + host + ']' if ':' in host else host}:{port}/health"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return False
+        try:
+            with opener.open(url, timeout=1) as response:
+                if response.status == 200:
+                    # Another server on the port answers too; ours would have died on bind.
+                    time.sleep(0.2)
+                    return proc.poll() is None
+        except OSError:
+            pass
+        time.sleep(0.1)
+    return False
+
+
 class _UserError(Exception):
     """A problem with the user's files, printed as one line with exit code 1."""
 
@@ -214,6 +243,18 @@ def start(ctx: click.Context, host: str | None, port: int | None, daemon: bool) 
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
+        if not _wait_for_daemon(proc, h, p, DAEMON_START_TIMEOUT):
+            if proc.poll() is not None:
+                raise _UserError(
+                    f"Sentinel exited during start (exit code {proc.returncode}). "
+                    "Run 'sentinel start' without --daemon to see why."
+                )
+            click.echo(
+                f"Sentinel started in background (PID {proc.pid}) but is not answering "
+                f"on {h}:{p} after {DAEMON_START_TIMEOUT:g} s.",
+                err=True,
+            )
+            return
         click.echo(f"Sentinel started in background (PID {proc.pid}) on {h}:{p}")
     else:
         from sentinel.server import run_server

@@ -87,7 +87,7 @@ Start pi, or `/reload` in a running session. The extension starts the server if 
 
 ```text
 sentinel init [--data-dir DIR]     # write config if missing, generate keys if missing
-sentinel start [--host H] [--port P] [--daemon]   # --daemon: Python only
+sentinel start [--host H] [--port P] [--daemon]   # --daemon: Python only; returns once the server answers
 sentinel stop                      # stop the server from sentinel.pid
 sentinel status                    # server, FSM state, length of receipts.jsonl
 sentinel state                     # current state, allowed tools, transitions
