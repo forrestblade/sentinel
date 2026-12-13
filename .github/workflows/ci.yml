@@ -71,7 +71,7 @@ jobs:
           SENTINEL_RUST_BIN: target/debug/sentinel
 
   pi-extension:
-    name: pi extension typecheck
+    name: pi extension typecheck and tests
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -87,3 +87,5 @@ jobs:
         run: npm ci --no-audit --no-fund
       - name: tsc --noEmit
         run: npm run typecheck
+      - name: node --test
+        run: npm test
