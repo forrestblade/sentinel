@@ -190,11 +190,13 @@ fn persist(state: &FsmState, state_path: &PathBuf) -> Result<(), FsmError> {
     Ok(())
 }
 
+/// Same as Python's `re.fullmatch`: the whole value must match. Anchoring the
+/// pattern matters for alternations: unanchored, `read|readme` finds `read` in
+/// `readme` first and the span check then fails.
 fn regex_full_match(pattern: &str, value: &str) -> bool {
-    Regex::new(pattern)
-        .ok()
-        .and_then(|regex| regex.find(value))
-        .is_some_and(|matched| matched.start() == 0 && matched.end() == value.len())
+    Regex::new(&format!(r"\A(?:{pattern})\z"))
+        .map(|regex| regex.is_match(value))
+        .unwrap_or(false)
 }
 
 fn guards_pass(transition: &Transition, tool_input: &Value) -> bool {
