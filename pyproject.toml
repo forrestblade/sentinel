@@ -17,6 +17,11 @@ dev = [
     "pytest-aiohttp>=1.0",
 ]
 
+# The Rust port lives in src/, which setuptools would otherwise take for a
+# src-layout package directory and install no Python package at all.
+[tool.setuptools]
+packages = ["sentinel"]
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 
