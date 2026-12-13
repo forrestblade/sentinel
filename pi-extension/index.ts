@@ -6,7 +6,7 @@ const SENTINEL_COMMAND = process.env.SENTINEL_COMMAND ?? "sentinel";
 const SENTINEL_CONFIG = process.env.SENTINEL_CONFIG;
 
 type Transition = { to: string; trigger: string; guards?: Array<{ field: string; pattern: string }> };
-type SentinelState =
+export type SentinelState =
   | "idle"
   | "thinking"
   | "planning"
@@ -18,7 +18,7 @@ type SentinelState =
   | "developing"
   | "reviewing";
 
-type InferredState = { state: SentinelState; reason: string };
+export type InferredState = { state: SentinelState; reason: string };
 
 async function post(path: string, body: unknown, signal?: AbortSignal) {
   const response = await fetch(`${SENTINEL_URL}${path}`, {
@@ -85,7 +85,7 @@ function formatToolList(tools: string[] = [], max = 6) {
   return `${tools.slice(0, max).join(", ")} +${tools.length - max} more`;
 }
 
-function inferStateFromText(text: string): InferredState {
+export function inferStateFromText(text: string): InferredState {
   const normalized = text.toLowerCase();
   if (/\b(push|publish|upload)\b.*\b(commit|branch|remote|origin)\b|\bgit\s+push\b/.test(normalized)) {
     return { state: "pushing", reason: "user context mentions pushing" };
@@ -130,7 +130,7 @@ function isReadOnlyBash(command: string) {
   return /^\s*(ls|dir|pwd|echo|cat|type|find|rg|grep|git\s+(status|diff|log|show|branch)|npm\s+ls|pnpm\s+ls)\b/.test(command);
 }
 
-function inferStateFromToolCall(toolName: string, input: any): InferredState | undefined {
+export function inferStateFromToolCall(toolName: string, input: any): InferredState | undefined {
   if (toolName === "bash" && typeof input?.command === "string") {
     const command = input.command;
     if (isTestCommand(command)) return { state: "testing", reason: "bash command runs tests" };
