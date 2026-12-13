@@ -47,16 +47,19 @@ async function healthy(signal?: AbortSignal) {
 }
 
 // The Rust server answers within ~0.1 s; the Python one needs ~1.3 s on an M3 Pro.
-async function waitHealthy(timeoutMs = 5000, stepMs = 100) {
+async function waitHealthy(timeoutMs = 5000, stepMs = 100, gaveUp: () => boolean = () => false) {
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  while (Date.now() < deadline && !gaveUp()) {
     if (await healthy()) return true;
     await new Promise((resolve) => setTimeout(resolve, stepMs));
   }
   return healthy();
 }
 
-function startSentinel() {
+type StartAttempt = { error?: Error };
+
+function startSentinel(): StartAttempt {
+  const attempt: StartAttempt = {};
   const args = SENTINEL_CONFIG ? ["--config", SENTINEL_CONFIG, "start"] : ["start"];
   const child = spawn(SENTINEL_COMMAND, args, {
     detached: true,
@@ -64,8 +67,12 @@ function startSentinel() {
     windowsHide: true,
     shell: process.platform === "win32",
   });
+  // Without a listener a missing command (ENOENT) is an uncaught exception in pi.
+  child.on("error", (error) => {
+    attempt.error = error;
+  });
   child.unref();
-  return true;
+  return attempt;
 }
 
 function formatTransitions(transitions: Transition[] = []) {
@@ -148,7 +155,6 @@ export function inferStateFromToolCall(toolName: string, input: any): InferredSt
 
 export default function (pi: ExtensionAPI) {
   let warnedDown = false;
-  let started = false;
   // Keep the status-line indicator on by default. The larger widget is opt-in
   // so the same Sentinel state is not rendered twice in the normal TUI.
   let widgetVisible = false;
@@ -219,13 +225,10 @@ export default function (pi: ExtensionAPI) {
   }
 
   pi.on("session_start", async (event, ctx) => {
-    let startedNow = false;
-    if (!(await healthy())) {
-      started = startSentinel();
-      startedNow = started;
-    }
+    let attempt: StartAttempt | undefined;
+    if (!(await healthy())) attempt = startSentinel();
 
-    if (await waitHealthy(startedNow ? 5000 : 0)) {
+    if (await waitHealthy(attempt ? 5000 : 0, 100, () => attempt?.error !== undefined)) {
       warnedDown = false;
       try {
         await registerSession(ctx, event.reason);
@@ -233,7 +236,8 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.notify(`Sentinel session log failed: ${String(error)}`, "warning");
       }
     } else {
-      ctx.ui.notify("Sentinel off; fail-open.", "warning");
+      const why = attempt?.error ? ` (could not start ${SENTINEL_COMMAND}: ${attempt.error.message})` : "";
+      ctx.ui.notify(`Sentinel off; fail-open.${why}`, "warning");
       warnedDown = true;
     }
 
