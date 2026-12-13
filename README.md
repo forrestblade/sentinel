@@ -6,7 +6,7 @@ State-based tool gating and signed, hash-chained receipts for the [pi](https://p
 
 Sentinel is a small HTTP server on `127.0.0.1:9800`. A pi extension asks it before every tool call whether the tool is allowed in the current workflow state, and tells it about every result. The server decides with a finite state machine (FSM) configured in YAML, not with a prompt, and writes each decision and result as a receipt: Ed25519-signed and linked to the previous one by SHA-256, so later edits, deletions and reordering show up.
 
-There are two implementations of the same server and CLI, Python (`sentinel/`) and Rust (`src/`). They read the same config, write the same files and verify each other's receipts for ASCII text. Which one is the main one is still [open](docs/open-questions.md#1-which-implementation-is-the-main-one).
+There are two implementations of the same server and CLI, Python (`sentinel/`) and Rust (`src/`). They read the same config, write the same files and verify each other's receipts as long as signed text holds only ASCII characters other than DEL (U+007F). Which one is the main one is still [open](docs/open-questions.md#1-which-implementation-is-the-main-one).
 
 ```text
 pi tool call

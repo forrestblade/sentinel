@@ -147,7 +147,7 @@ for f in "$D"/receipts.jsonl "$D"/sessions/*/receipts.jsonl; do
 done
 ```
 
-Like `sentinel verify`, it reads only the ten receipt fields (the signature covers the other nine), ignores any other field and refuses a line that gives a receipt field twice (`tests/test_verify_public_script.py` checks that they agree). It follows Python's serialisation, so like `sentinel verify` in Python it rejects receipts the Rust server wrote with non-ASCII text in `tool_name` or `state` (see [Python and Rust](python-and-rust.md#where-they-differ)).
+Like `sentinel verify`, it reads only the ten receipt fields (the signature covers the other nine), ignores any other field and refuses a line that gives a receipt field twice (`tests/test_verify_public_script.py` checks that they agree). It follows Python's serialisation, so like `sentinel verify` in Python it rejects receipts the Rust server wrote with non-ASCII text or DEL in `tool_name` or `state` (see [Python and Rust](python-and-rust.md#where-they-differ)).
 
 ## What receipts do and do not prove
 

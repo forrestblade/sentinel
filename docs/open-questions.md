@@ -14,10 +14,10 @@ Whatever the choice, the README's quick start and the pi extension's default `SE
 
 ## 2. Non-ASCII text in signed fields
 
-Python signs `\uXXXX` escapes, Rust raw UTF-8 ([details](python-and-rust.md#where-they-differ)). Today a receipt with a non-ASCII `tool_name` or `state` verifies only with the side that wrote it, and inputs with non-ASCII text get different hashes.
+For every character outside ASCII and for DEL (U+007F), the one ASCII character where they differ, Python signs `\uXXXX` escapes and Rust raw UTF-8 ([details](python-and-rust.md#where-they-differ)). Today a receipt whose `tool_name` or `state` holds such a character verifies only with the side that wrote it, and inputs with such characters get different hashes.
 
-- Make Rust escape like Python (`ensure_ascii`). Existing Rust chains with non-ASCII text would stop verifying.
-- Make Python write raw UTF-8 (`ensure_ascii=False`). Existing Python chains with non-ASCII text would stop verifying.
+- Make Rust escape like Python (`ensure_ascii`). Existing Rust chains with non-ASCII text or DEL would stop verifying.
+- Make Python write raw UTF-8 (`ensure_ascii=False`). Existing Python chains with non-ASCII text or DEL would stop verifying.
 - Leave it, and keep it documented and pinned by tests.
 
 A version field in the receipt, or a verifier that accepts both encodings, would let either change keep old chains valid.

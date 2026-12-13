@@ -20,7 +20,7 @@ Neither is marked as the main one yet; see [open questions](open-questions.md). 
 - `sentinel.yaml` (default `~/.config/sentinel/sentinel.yaml`) and the data directory layout ([receipts](receipts.md#where-receipts-go)).
 - The key files: PKCS#8 and SPKI PEM, private key written 0600.
 - The subcommands and their options, except `start --daemon`.
-- The receipt format for ASCII text. Each `sentinel verify` accepts chains the other wrote, and each server can take over a data directory the other wrote: it reads `state.json` and appends to the same chain.
+- The receipt format, as long as the signed text (`tool_name`, `state`, `event` and the rest) holds only ASCII characters other than DEL (U+007F): every other ASCII character, control characters included, is written the same way by both (`tests/receipt.rs`, `tests/test_receipt.py`). Each `sentinel verify` accepts chains the other wrote, and each server can take over a data directory the other wrote: it reads `state.json` and appends to the same chain.
 
 ## Parity tests
 
@@ -36,7 +36,7 @@ Neither is marked as the main one yet; see [open questions](open-questions.md). 
 
 These differences are pinned by the tests above, so a change on either side shows up. None of them has been decided; they are listed in [open questions](open-questions.md).
 
-- **Non-ASCII text in a receipt.** Python serialises the canonical form with `\uXXXX` escapes for every character outside ASCII and for DEL (U+007F); Rust writes those characters as raw UTF-8. A receipt whose `tool_name` or `state` contains such a character is signed over different bytes, so it verifies only with the implementation that wrote it (`tests/parity/chains/*-nonascii.jsonl`). The same rule changes `tool_input_hash` and `tool_output_hash` for inputs and outputs containing such characters; that does not break verification, but the same call gets a different hash from each server.
+- **Non-ASCII text and DEL in a receipt.** Python serialises the canonical form with `\uXXXX` escapes for every character outside ASCII and for DEL (U+007F); Rust writes those characters as raw UTF-8. A receipt whose `tool_name` or `state` contains such a character is signed over different bytes, so it verifies only with the implementation that wrote it (`tests/parity/chains/*-nonascii.jsonl`). The same rule changes `tool_input_hash` and `tool_output_hash` for inputs and outputs containing such characters; that does not break verification, but the same call gets a different hash from each server.
 - **Numbers in tool inputs and outputs.** Python writes small exponents with two digits (`1.5e-07`) and Rust with one (`1.5e-7`), and integers above the u64 range stay exact in Python but become floats in Rust. Only the stored hashes differ (`tests/parity/hashes.json`).
 - **Timestamps.** Python stores `time.time()` at full precision; Rust rounds to milliseconds. Both verify either.
 - **Text, not format.** The deny reason lists the allowed patterns as a Python list in Python (`['read', 'bash']`) and as a Rust debug list in Rust (`["read", "bash"]`). A guard on a non-string input field compares against `str(value)` in Python (`True`, `None`) and against JSON in Rust (`true`, `null`). Patterns use Python's `re` in one and Rust's `regex` in the other: lookaround and backreferences load in Python and fail config loading in Rust.
