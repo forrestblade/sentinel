@@ -1,0 +1,127 @@
+# Receipts: how they are signed and verified
+
+Every call to `/gate`, `/receipt` and `/transition` appends one signed receipt to a JSONL file. Both servers (Python and Rust) write the same format; the exceptions are listed in [Python and Rust](python-and-rust.md#where-they-differ).
+
+## Where receipts go
+
+Everything lives in `data_dir` from `sentinel.yaml` (default `~/.config/sentinel/data`):
+
+```text
+data_dir/
+  keys/sentinel.key        Ed25519 private key, PKCS#8 PEM, mode 0600
+  keys/sentinel.pub        Ed25519 public key, SPKI PEM
+  state.json               current FSM state
+  receipts.jsonl           the main chain (used while no session is active)
+  sessions.jsonl           one line per session start and end
+  current_session.json     the last session start or end
+  sessions/<name>-<hash>/receipts.jsonl   one chain per session
+  sentinel.pid             while the server runs
+```
+
+`POST /session` switches the server to the chain for that session (`<name>` is the file stem of `session_id`, `<hash>` the first 16 hex digits of its SHA-256), so a resumed session continues its own chain. `POST /session/end` switches back to `receipts.jsonl`. The pi extension calls both, so receipts from pi sessions land under `sessions/`, not in `receipts.jsonl`.
+
+## A receipt
+
+One JSON object per line. This one came from `POST /gate` with `{"tool_name": "read", "tool_input": {"path": "README.md"}}` on a fresh data directory:
+
+```json
+{
+  "id": "01a26dbb-ca43-7618-afa2-4aee616c6d7f",
+  "seq": 0,
+  "timestamp": 1797137353.283571,
+  "tool_name": "read",
+  "tool_input_hash": "7d6441497d2a000b8143602a7817c90abe7db88e139f89c062a1c36cfe0ad9d6",
+  "tool_output_hash": null,
+  "state": "idle",
+  "prev_hash": "64b07641fa675200384827cd65d9d7e5081e0fa73d2a6c002ecf2baa01b15970",
+  "event": "gate_allow",
+  "signature": "9OvMzlHmS81MbgMlE56TAmEhP3i3nleh6G5Own9ClCx0RIv2Geni+qX1P6CLz1cddKTyc3deKjaYXaj3IgqgCQ=="
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `id` | UUIDv7, so ids sort by time |
+| `seq` | position in this chain, from 0 |
+| `timestamp` | Unix seconds (Python keeps full precision, Rust milliseconds) |
+| `tool_name` | the tool, or `manual_transition` for `/transition` |
+| `tool_input_hash` | SHA-256 hex of the tool input as canonical JSON (below). For `/transition` the input is `{"from", "to", "reason"}` |
+| `tool_output_hash` | same for the tool output; only `post_receipt` has one, otherwise `null` |
+| `state` | FSM state when the receipt was written |
+| `prev_hash` | SHA-256 hex of the previous receipt's canonical form; for `seq` 0 the SHA-256 of `sentinel:genesis` |
+| `event` | `gate_allow`, `gate_deny`, `post_receipt` or `transition` |
+| `signature` | base64 Ed25519 signature over the canonical form |
+
+Only hashes are stored, never the inputs or outputs themselves.
+
+## Canonical form
+
+"Canonical JSON" is the value serialised with keys sorted and no whitespace (`separators=(",", ":")` in Python). For example, the input hash above and the genesis hash can be reproduced with:
+
+```bash
+printf '{"path":"README.md"}' | shasum -a 256
+# 7d6441497d2a000b8143602a7817c90abe7db88e139f89c062a1c36cfe0ad9d6
+printf 'sentinel:genesis' | shasum -a 256
+# 64b07641fa675200384827cd65d9d7e5081e0fa73d2a6c002ecf2baa01b15970
+```
+
+A receipt's canonical form is the receipt without `signature`, serialised the same way and encoded as UTF-8. The server signs those bytes with the private key and hashes them for the next receipt's `prev_hash`.
+
+## Verifying
+
+```bash
+sentinel verify
+```
+
+reads `data_dir/receipts.jsonl`, recomputes each canonical form, checks the signature with `keys/sentinel.pub` and the link to the previous receipt, and stops at the first failure:
+
+```text
+Chain valid: 4 receipts verified
+CHAIN BROKEN at seq 1: Seq 1: invalid signature
+```
+
+It exits 1 when the chain is broken. A changed field breaks the signature; a deleted, inserted or reordered receipt breaks `prev_hash`. Receipts removed from the end of the file are not detected, because nothing records how long the chain was.
+
+Two limits, the same in both implementations:
+
+- `sentinel verify` checks only `receipts.jsonl`, not the per-session chains under `sessions/`, which is where the pi extension's receipts go.
+- It loads the private key as well as the public key, so it cannot run where only the public key is.
+
+Until that changes, this script verifies any one chain file with the public key alone. It uses `cryptography`, which `pip install` already brings in:
+
+```python
+# verify_public.py PUBLIC_KEY_PEM CHAIN_JSONL
+import base64, hashlib, json, sys
+from cryptography.hazmat.primitives.serialization import load_pem_public_key
+
+public_key = load_pem_public_key(open(sys.argv[1], "rb").read())
+prev_hash = hashlib.sha256(b"sentinel:genesis").hexdigest()
+count = 0
+for line in open(sys.argv[2], encoding="utf-8"):
+    if not line.strip():
+        continue
+    receipt = json.loads(line)
+    signature = base64.b64decode(receipt.pop("signature"))
+    canonical = json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode()
+    if receipt["prev_hash"] != prev_hash:
+        sys.exit(f"seq {receipt['seq']}: prev_hash does not match the previous receipt")
+    public_key.verify(signature, canonical)  # raises InvalidSignature
+    prev_hash = hashlib.sha256(canonical).hexdigest()
+    count += 1
+print(f"{count} receipts verified")
+```
+
+```bash
+D=~/.config/sentinel/data
+for f in "$D"/receipts.jsonl "$D"/sessions/*/receipts.jsonl; do
+  python verify_public.py "$D/keys/sentinel.pub" "$f"
+done
+```
+
+It follows Python's serialisation, so like `sentinel verify` in Python it rejects receipts the Rust server wrote with non-ASCII text in `tool_name` or `state` (see [Python and Rust](python-and-rust.md#where-they-differ)).
+
+## What receipts do and do not prove
+
+- They show that whoever held the private key signed this sequence of events, and that nobody without the key changed it afterwards, except by cutting receipts off the end.
+- The key sits next to the receipts, unencrypted. Anyone who can read `sentinel.key` can write a new valid chain. Copy `sentinel.pub` somewhere else if you want to check chains later against a key that cannot have been swapped.
+- The pi extension fails open: while the server is down, tools run and no receipts are written. A gap in time between receipts is visible; the missing calls are not.
