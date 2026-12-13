@@ -71,8 +71,13 @@ jobs:
           SENTINEL_RUST_BIN: target/debug/sentinel
 
   pi-extension:
-    name: pi extension typecheck and tests
+    name: pi extension (Node ${{ matrix.node-version }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 22 is the oldest Node pi supports (engines: >=22.19).
+        node-version: [22, 24]
     defaults:
       run:
         working-directory: pi-extension
@@ -80,7 +85,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version: ${{ matrix.node-version }}
           cache: npm
           cache-dependency-path: pi-extension/package-lock.json
       - name: Install

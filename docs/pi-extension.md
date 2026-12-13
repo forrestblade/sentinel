@@ -100,7 +100,7 @@ Not checked: the interactive TUI (status line, widget and the three commands), a
 ```bash
 cd pi-extension
 npm ci
-npm test            # node --test, straight from TypeScript (Node 22.18 or newer)
+npm test            # node --test, straight from TypeScript (Node 22.19 or newer, the oldest pi supports)
 npm run typecheck
 ```
 
