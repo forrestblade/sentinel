@@ -96,23 +96,44 @@ Until that changes, this script verifies any one chain file with the public key 
 ```python
 # verify_public.py PUBLIC_KEY_PEM CHAIN_JSONL
 import base64, hashlib, json, sys
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.serialization import load_pem_public_key
+
+FIELDS = ["id", "seq", "timestamp", "tool_name", "tool_input_hash",
+          "tool_output_hash", "state", "prev_hash", "event"]
+
+def receipt_fields(pairs):
+    # Like sentinel verify: a receipt field given twice is refused,
+    # any other field is ignored.
+    seen = {}
+    for key, value in pairs:
+        if key in seen and key in FIELDS + ["signature"]:
+            raise ValueError(f"duplicate field '{key}'")
+        seen[key] = value
+    return seen
 
 public_key = load_pem_public_key(open(sys.argv[1], "rb").read())
 prev_hash = hashlib.sha256(b"sentinel:genesis").hexdigest()
 count = 0
-for line in open(sys.argv[2], encoding="utf-8"):
+for number, line in enumerate(open(sys.argv[2], encoding="utf-8")):
     if not line.strip():
         continue
-    receipt = json.loads(line)
-    signature_text = receipt.pop("signature")
+    try:
+        line_data = json.loads(line, object_pairs_hook=receipt_fields)
+        receipt = {name: line_data[name] for name in FIELDS}
+        signature_text = line_data["signature"]
+    except (ValueError, KeyError, TypeError) as e:
+        sys.exit(f"line {number}: not a receipt: {e}")
     signature = base64.b64decode(signature_text, validate=True)
     if base64.b64encode(signature).decode() != signature_text:
         sys.exit(f"seq {receipt['seq']}: signature is not canonical base64")
     canonical = json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode()
     if receipt["prev_hash"] != prev_hash:
         sys.exit(f"seq {receipt['seq']}: prev_hash does not match the previous receipt")
-    public_key.verify(signature, canonical)  # raises InvalidSignature
+    try:
+        public_key.verify(signature, canonical)
+    except InvalidSignature:
+        sys.exit(f"seq {receipt['seq']}: invalid signature")
     prev_hash = hashlib.sha256(canonical).hexdigest()
     count += 1
 print(f"{count} receipts verified")
@@ -126,7 +147,7 @@ for f in "$D"/receipts.jsonl "$D"/sessions/*/receipts.jsonl; do
 done
 ```
 
-It follows Python's serialisation, so like `sentinel verify` in Python it rejects receipts the Rust server wrote with non-ASCII text in `tool_name` or `state` (see [Python and Rust](python-and-rust.md#where-they-differ)).
+Like `sentinel verify`, it signs over the ten receipt fields only, ignores any other field and refuses a line that gives a receipt field twice (`tests/test_verify_public_script.py` checks that they agree). It follows Python's serialisation, so like `sentinel verify` in Python it rejects receipts the Rust server wrote with non-ASCII text in `tool_name` or `state` (see [Python and Rust](python-and-rust.md#where-they-differ)).
 
 ## What receipts do and do not prove
 
