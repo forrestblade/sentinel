@@ -76,8 +76,8 @@ sentinel verify
 reads `data_dir/receipts.jsonl`, recomputes each canonical form, checks the signature with `keys/sentinel.pub` and the link to the previous receipt, and stops at the first failure:
 
 ```text
-Chain valid: 4 receipts verified
-CHAIN BROKEN at seq 1: Seq 1: invalid signature
+Chain valid: 3 receipts verified
+CHAIN BROKEN at seq 2: Seq 2: invalid signature
 ```
 
 It exits 1 when the chain is broken. A changed field breaks the signature; a deleted, inserted or reordered receipt breaks `prev_hash`. Receipts removed from the end of the file are not detected, because nothing records how long the chain was.
@@ -87,7 +87,7 @@ Two limits, the same in both implementations:
 - `sentinel verify` checks only `receipts.jsonl`, not the per-session chains under `sessions/`, which is where the pi extension's receipts go.
 - It loads the private key as well as the public key, so it cannot run where only the public key is.
 
-Until that changes, this script verifies any one chain file with the public key alone. It uses `cryptography`, which `pip install` already brings in:
+Until that changes, this script verifies any one chain file with the public key alone. It needs the `cryptography` package: run it with the Python from your Sentinel install, which already has it, or `pip install cryptography` elsewhere.
 
 ```python
 # verify_public.py PUBLIC_KEY_PEM CHAIN_JSONL
@@ -114,6 +114,7 @@ print(f"{count} receipts verified")
 ```bash
 D=~/.config/sentinel/data
 for f in "$D"/receipts.jsonl "$D"/sessions/*/receipts.jsonl; do
+  [ -f "$f" ] || continue
   python verify_public.py "$D/keys/sentinel.pub" "$f"
 done
 ```
