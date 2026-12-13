@@ -63,12 +63,15 @@ def check_config(data: bytes) -> None:
     assert fsm.initial_state in fsm.states
     for name, state in fsm.states.items():
         assert state.name == name
+        assert isinstance(state.description, str)
         for pattern in state.allowed_tools:
             re.compile(pattern)
     for transition in fsm.transitions:
         assert transition.from_state == "*" or transition.from_state in fsm.states
         assert transition.to_state in fsm.states
+        assert isinstance(transition.trigger, str)
         for guard in transition.guards:
+            assert isinstance(guard.field, str)
             re.compile(guard.pattern)
 
 

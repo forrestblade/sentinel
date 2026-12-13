@@ -39,6 +39,7 @@ fsm:
 
 - A tool is allowed if any pattern in `allowed_tools` matches the whole name (`read|readme` matches `readme`, `rea` does not match `read`).
 - A transition with a tool name as `trigger` runs after `/gate` allows that tool and all its guards match. The receipt for that call carries the state before the transition.
+- Quote any text YAML would read as a number or boolean (`trigger: "5"`, `description: "yes"`): the Python side refuses an unquoted one, the Rust side reads it as its text ([details](python-and-rust.md#where-they-differ)).
 - `manual` transitions are listed by `/state` and `sentinel state`, but `/transition` (and `sentinel transition`) accepts any state defined under `states`, whether or not a transition to it is listed. Unknown states are rejected with 400.
 - The Python server uses Python's `re`, the Rust server the `regex` crate. Lookaround and backreferences work only in Python; the Rust server refuses to load a config that uses them.
 

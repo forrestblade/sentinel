@@ -241,3 +241,42 @@ fn config_error_is_public_error_type() {
     let (_dir, path) = write_config("server: {}\n");
     takes_config_error(load_config(&path).unwrap_err());
 }
+
+/// What Python's loader matches (tests/test_config.py): a list or mapping
+/// as description, trigger or guard field is refused, a null description is
+/// empty, a null trigger is manual and a null guard field is refused.
+#[test]
+fn text_fields_refuse_lists_and_mappings_and_default_on_null() {
+    for yaml in [
+        "fsm: {initial_state: a, states: {a: {description: [x]}}}",
+        "fsm: {initial_state: a, states: {a: {description: {x: 1}}}}",
+        "fsm: {initial_state: a, states: {a: {}}, transitions: [{from: a, to: a, trigger: [bash]}]}",
+        "fsm: {initial_state: a, states: {a: {}}, transitions: [{from: a, to: a, guards: [{field: [f], pattern: x}]}]}",
+    ] {
+        assert_config_error_contains(yaml, "expected a string");
+    }
+    assert_config_error_contains(
+        "fsm: {initial_state: a, states: {a: {}}, transitions: [{from: a, to: a, guards: [{field: null, pattern: x}]}]}",
+        "Guard must have 'field' and 'pattern'",
+    );
+
+    let (_dir, path) = write_config(
+        "fsm: {initial_state: a, states: {a: {description: null}}, transitions: [{from: a, to: a, trigger: ~}]}",
+    );
+    let config = load_config(&path).unwrap();
+    assert_eq!(config.fsm.states["a"].description, "");
+    assert_eq!(config.fsm.transitions[0].trigger, "manual");
+}
+
+/// Where Rust is more lenient than Python: an unquoted number or boolean is
+/// read as its text. Python refuses it (docs/python-and-rust.md).
+#[test]
+fn text_fields_read_unquoted_scalars_as_text() {
+    let (_dir, path) = write_config(
+        "fsm: {initial_state: a, states: {a: {description: 5}}, transitions: [{from: a, to: a, trigger: true, guards: [{field: 1.5, pattern: x}]}]}",
+    );
+    let config = load_config(&path).unwrap();
+    assert_eq!(config.fsm.states["a"].description, "5");
+    assert_eq!(config.fsm.transitions[0].trigger, "true");
+    assert_eq!(config.fsm.transitions[0].guards[0].field, "1.5");
+}

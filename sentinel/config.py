@@ -84,6 +84,17 @@ def _name(value: object, what: str) -> object:
     return value
 
 
+def _text(value: object, default: str, what: str) -> str:
+    """A text field: missing or null gives `default`, as in Rust. Anything
+    other than a string is refused; Rust reads an unquoted number or boolean
+    as its text, Python asks for quotes (docs/python-and-rust.md)."""
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        raise ConfigError(f"{what} must be a string, got {value!r}")
+    return value
+
+
 def _pattern(value: object, where: str) -> str:
     if not isinstance(value, str):
         raise ConfigError(f"Invalid regex in {where}: {value!r} is not a string")
@@ -150,7 +161,7 @@ def load_config(config_path: Path) -> SentinelConfig:
             _pattern(pattern, f"state '{name}' allowed_tools")
         states[name] = StateConfig(
             name=name,
-            description=state_data.get("description", ""),
+            description=_text(state_data.get("description"), "", f"State '{name}' description"),
             allowed_tools=patterns,
         )
 
@@ -163,7 +174,7 @@ def load_config(config_path: Path) -> SentinelConfig:
             raise ConfigError(f"Transition must be a mapping: {t!r}")
         from_state = _name(t.get("from"), "Transition 'from'")
         to_state = _name(t.get("to"), "Transition 'to'")
-        trigger = t.get("trigger", "manual")
+        trigger = _text(t.get("trigger"), "manual", "Transition 'trigger'")
 
         if not from_state or not to_state:
             raise ConfigError(f"Transition must have 'from' and 'to': {t}")
@@ -175,10 +186,11 @@ def load_config(config_path: Path) -> SentinelConfig:
 
         guards = []
         for g in _sequence(t.get("guards"), "Transition guards"):
-            if not isinstance(g, dict) or "field" not in g or "pattern" not in g:
+            if not isinstance(g, dict) or g.get("field") is None or "pattern" not in g:
                 raise ConfigError(f"Guard must have 'field' and 'pattern': {g}")
             guards.append(GuardCondition(
-                field=g["field"], pattern=_pattern(g["pattern"], "guard pattern"),
+                field=_text(g["field"], "", "Guard 'field'"),
+                pattern=_pattern(g["pattern"], "guard pattern"),
             ))
 
         transitions.append(Transition(
