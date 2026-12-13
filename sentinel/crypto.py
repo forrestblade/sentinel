@@ -73,9 +73,17 @@ def sign(private_key: Ed25519PrivateKey, data: bytes) -> str:
 
 
 def verify(public_key: Ed25519PublicKey, data: bytes, signature_b64: str) -> bool:
-    """Verify an Ed25519 signature. Returns True if valid, False otherwise."""
+    """Verify an Ed25519 signature. Returns True if valid, False otherwise.
+
+    Only the canonical base64 text of the signature is accepted, as in the
+    Rust version: plain b64decode skips characters outside the alphabet and
+    ignores the unused bits of the last character, so several texts would
+    pass as one signature.
+    """
     try:
-        raw_sig = base64.b64decode(signature_b64)
+        raw_sig = base64.b64decode(signature_b64, validate=True)
+        if base64.b64encode(raw_sig).decode("ascii") != signature_b64:
+            return False
         public_key.verify(raw_sig, data)
         return True
     except Exception:

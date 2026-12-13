@@ -101,7 +101,10 @@ for line in open(sys.argv[2], encoding="utf-8"):
     if not line.strip():
         continue
     receipt = json.loads(line)
-    signature = base64.b64decode(receipt.pop("signature"))
+    signature_text = receipt.pop("signature")
+    signature = base64.b64decode(signature_text, validate=True)
+    if base64.b64encode(signature).decode() != signature_text:
+        sys.exit(f"seq {receipt['seq']}: signature is not canonical base64")
     canonical = json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode()
     if receipt["prev_hash"] != prev_hash:
         sys.exit(f"seq {receipt['seq']}: prev_hash does not match the previous receipt")
