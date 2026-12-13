@@ -103,6 +103,88 @@ fn parse_all(text: &str) -> Option<Vec<Receipt>> {
         .collect()
 }
 
+/// A JSON object with the receipt's keys and values of any type, the kind of
+/// line a damaged or hand-edited file can hold.
+fn receipt_shaped_line() -> impl Strategy<Value = String> {
+    let field = prop_oneof![
+        Just(Value::Null),
+        any::<bool>().prop_map(Value::Bool),
+        prop_oneof![Just(i64::MAX), Just(i64::MIN), Just(-1i64), any::<i64>()]
+            .prop_map(Value::from),
+        any::<f64>()
+            .prop_filter("finite", |x| x.is_finite())
+            .prop_map(Value::from),
+        any::<String>().prop_map(Value::from),
+        "[0-9a-fé]{0,40}".prop_map(Value::from),
+    ];
+    let keys = vec![
+        "id",
+        "seq",
+        "timestamp",
+        "tool_name",
+        "tool_input_hash",
+        "tool_output_hash",
+        "state",
+        "prev_hash",
+        "event",
+        "signature",
+    ];
+    prop::collection::vec((any::<bool>(), field), keys.len()).prop_map(move |values| {
+        let mut map = Map::new();
+        for (key, (keep, value)) in keys.iter().zip(values) {
+            if keep {
+                map.insert((*key).to_string(), value);
+            }
+        }
+        Value::Object(map).to_string()
+    })
+}
+
+/// A line that parses as a receipt but whose fields hold any text and any
+/// sequence number, so it fails the checks after parsing.
+fn forged_receipt_line() -> impl Strategy<Value = String> {
+    let text = prop_oneof![any::<String>(), "[0-9a-fé]{0,40}"];
+    (
+        (
+            text.clone(),
+            prop_oneof![Just(i64::MAX), any::<i64>()],
+            any::<f64>().prop_filter("finite", |x| x.is_finite()),
+        ),
+        (text.clone(), text.clone(), prop::option::of(text.clone())),
+        (text.clone(), text.clone(), text.clone(), text),
+    )
+        .prop_map(
+            |(
+                (id, seq, timestamp),
+                (tool_name, tool_input_hash, tool_output_hash),
+                (state, prev_hash, event, signature),
+            )| {
+                serde_json::to_string(&Receipt {
+                    id,
+                    seq,
+                    timestamp,
+                    tool_name,
+                    tool_input_hash,
+                    tool_output_hash,
+                    state,
+                    prev_hash,
+                    event,
+                    signature,
+                })
+                .unwrap()
+            },
+        )
+}
+
+fn garbage_line() -> impl Strategy<Value = String> {
+    prop_oneof![
+        forged_receipt_line(),
+        any::<String>().prop_map(|text| text.replace('\n', " ")),
+        receipt_shaped_line(),
+        json_value().prop_map(|value| value.to_string()),
+    ]
+}
+
 proptest! {
     #[test]
     fn sign_then_verify_passes(data in prop::collection::vec(any::<u8>(), 0..256), seed in any::<u8>()) {
@@ -209,6 +291,35 @@ proptest! {
         }
     }
 
+
+    /// Garbage lines anywhere in the file: verify, audit and reopening the
+    /// chain return results or errors, never panic.
+    #[test]
+    fn garbled_lines_never_panic(
+        entries in prop::collection::vec(entry(), 0..3),
+        garbage in prop::collection::vec((any::<prop::sample::Index>(), garbage_line()), 1..4),
+    ) {
+        let (_dir, path, _) = write_chain(&entries);
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+        for (at, line) in garbage {
+            let at = at.index(lines.len() + 1);
+            lines.insert(at, line);
+        }
+        fs::write(&path, lines.join("\n") + "\n").unwrap();
+
+        // Reopening reads the last line; it may refuse, but must not panic.
+        let _ = open_chain(path.clone());
+        let chain = open_chain_lenient(&path);
+        let (valid, last, message) = chain.verify_chain();
+        prop_assert!(!message.is_empty());
+        prop_assert!(last >= -1);
+        if !valid {
+            prop_assert!(last < lines.len() as i64);
+        }
+        let listed = chain.get_receipts(None, None, None, Some(5));
+        prop_assert!(listed.len() <= 5);
+    }
 }
 
 /// A chain over `path` whose own tail is not read, so damaged files can be

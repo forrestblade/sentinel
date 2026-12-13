@@ -233,7 +233,12 @@ impl ReceiptChain {
         let last = serde_json::from_str::<Receipt>(last_line)
             .map_err(|error| ReceiptError::new(format!("Failed to parse receipt tail: {error}")))?;
 
-        self.seq = last.seq + 1;
+        self.seq = last.seq.checked_add(1).ok_or_else(|| {
+            ReceiptError::new(format!(
+                "Failed to parse receipt tail: seq {} leaves no room for another receipt",
+                last.seq
+            ))
+        })?;
         self.prev_hash = sha256_hex(&last.canonical_bytes());
         Ok(())
     }

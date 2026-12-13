@@ -344,3 +344,22 @@ fn verify_reports_non_ascii_prev_hash_without_panicking() {
         "{message}"
     );
 }
+
+/// Reopening a chain whose last receipt has seq i64::MAX overflowed the next
+/// seq and panicked (debug) or wrapped to a negative seq (release).
+#[test]
+fn reopening_a_chain_at_max_seq_is_an_error() {
+    let (dir, private_key, public_key) = key_pair();
+    let path = dir.path().join("receipts.jsonl");
+    let line = json!({
+        "id": "x", "seq": i64::MAX, "timestamp": 0.0, "tool_name": "read",
+        "tool_input_hash": "", "tool_output_hash": null, "state": "idle",
+        "prev_hash": "", "event": "gate_allow", "signature": "",
+    });
+    std::fs::write(&path, format!("{line}\n")).unwrap();
+
+    let error = ReceiptChain::new(path, private_key, public_key)
+        .err()
+        .expect("a chain at the maximum seq must not open for appending");
+    assert!(error.to_string().contains("receipt tail"), "{error}");
+}
