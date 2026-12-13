@@ -224,14 +224,20 @@ fn stop(config_path: PathBuf) -> Result<(), String> {
         return Ok(());
     }
 
-    let pid = fs::read_to_string(&pid_path)
-        .map_err(|error| error.to_string())?
+    let text = String::from_utf8_lossy(&fs::read(&pid_path).map_err(|error| error.to_string())?)
         .trim()
         .to_string();
-    let result = terminate_process(&pid);
+    // PID 0 would signal the whole process group.
+    let pid = text.parse::<u32>().ok().filter(|pid| *pid > 0);
+    let result = pid.map(terminate_process);
     if pid_path.exists() {
         fs::remove_file(&pid_path).map_err(|error| error.to_string())?;
     }
+    let (Some(pid), Some(result)) = (pid, result) else {
+        return Err(format!(
+            "Invalid PID in PID file: \"{text}\" (removed the file)"
+        ));
+    };
     match result {
         Ok(()) => println!("Sentinel stopped (PID {pid})."),
         Err(_) => println!("Sentinel was not running (stale PID file)."),
@@ -239,10 +245,7 @@ fn stop(config_path: PathBuf) -> Result<(), String> {
     Ok(())
 }
 
-fn terminate_process(pid: &str) -> Result<(), String> {
-    let pid: u32 = pid
-        .parse()
-        .map_err(|_| format!("Invalid PID in PID file: {pid:?}"))?;
+fn terminate_process(pid: u32) -> Result<(), String> {
     let pid = pid.to_string();
     let mut command = if cfg!(windows) {
         let mut command = std::process::Command::new("taskkill");

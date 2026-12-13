@@ -316,6 +316,31 @@ fn stop_with_stale_pid_reports_not_running_and_removes_pid_file() {
     assert!(!pid_path.exists());
 }
 
+/// A PID file that does not hold a positive integer is reported, not taken
+/// for a stale one. PID 0 must never reach `kill`: `kill -TERM 0` signals the
+/// whole process group, the test runner's included.
+#[test]
+fn stop_refuses_an_invalid_pid_and_removes_the_pid_file() {
+    for pid in ["abc", "0", "-5", "", "1.5"] {
+        let dir = TempDir::new().unwrap();
+        let config_path = write_config(&dir);
+        let config = load_config(&config_path).unwrap();
+        let data_dir = std::path::PathBuf::from(&config.server.data_dir);
+        fs::create_dir_all(&data_dir).unwrap();
+        let pid_path = data_dir.join("sentinel.pid");
+        fs::write(&pid_path, format!("{pid}\n")).unwrap();
+
+        bin()
+            .args(["--config", config_path.to_str().unwrap(), "stop"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(format!(
+                "Invalid PID in PID file: \"{pid}\""
+            )));
+        assert!(!pid_path.exists(), "{pid}");
+    }
+}
+
 #[test]
 fn stop_terminates_running_server() {
     let dir = TempDir::new().unwrap();
