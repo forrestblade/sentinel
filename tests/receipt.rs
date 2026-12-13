@@ -497,3 +497,38 @@ fn check_chain_on_a_missing_or_blank_file_checks_nothing() {
     assert!(check.valid);
     assert_eq!(check.checked, 0);
 }
+
+/// JSON text for one character the way Python's `json.dumps` writes it for
+/// ASCII: short escapes, `\u00xx` in lower case for other control characters
+/// and for DEL, everything else as itself.
+fn python_ascii_escape(c: char) -> String {
+    match c {
+        '"' => "\\\"".to_string(),
+        '\\' => "\\\\".to_string(),
+        '\n' => "\\n".to_string(),
+        '\r' => "\\r".to_string(),
+        '\t' => "\\t".to_string(),
+        '\u{8}' => "\\b".to_string(),
+        '\u{c}' => "\\f".to_string(),
+        c if (c as u32) < 0x20 || c == '\u{7f}' => format!("\\u{:04x}", c as u32),
+        c => c.to_string(),
+    }
+}
+
+/// The canonical form agrees with Python's for every ASCII character but DEL,
+/// which Python escapes and Rust writes raw (docs/python-and-rust.md;
+/// tests/test_receipt.py pins the Python side).
+#[test]
+fn canonical_json_agrees_with_python_for_ascii_except_del() {
+    for code in 0u8..0x80 {
+        let c = char::from(code);
+        let rust = serde_json::to_string(&c.to_string()).unwrap();
+        let python = format!("\"{}\"", python_ascii_escape(c));
+        if c == '\u{7f}' {
+            assert_eq!(rust, "\"\u{7f}\"");
+            assert_ne!(rust, python);
+        } else {
+            assert_eq!(rust, python, "character {code:#04x}");
+        }
+    }
+}

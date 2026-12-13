@@ -313,3 +313,27 @@ def test_check_chain_on_a_missing_or_blank_file_checks_nothing(key_pair, data_di
     check = chain.check_chain()
     assert check.valid
     assert check.checked == 0
+
+
+def _rust_ascii_escape(c: str) -> str:
+    """JSON text for one ASCII character the way serde_json writes it."""
+    short = {'"': '\\"', "\\": "\\\\", "\n": "\\n", "\r": "\\r", "\t": "\\t", "\b": "\\b", "\f": "\\f"}
+    if c in short:
+        return short[c]
+    if ord(c) < 0x20:
+        return f"\\u{ord(c):04x}"
+    return c
+
+
+def test_canonical_json_agrees_with_rust_for_ascii_except_del():
+    """Python escapes DEL, Rust writes it raw; every other ASCII character is
+    written alike (docs/python-and-rust.md; tests/receipt.rs pins the Rust side)."""
+    for code in range(0x80):
+        c = chr(code)
+        python = json.dumps(c, separators=(",", ":"))
+        rust = f'"{_rust_ascii_escape(c)}"'
+        if c == "\x7f":
+            assert python == '"\\u007f"'
+            assert python != rust
+        else:
+            assert python == rust, hex(code)
