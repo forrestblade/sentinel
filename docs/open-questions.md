@@ -7,7 +7,7 @@ Things the code does today that nobody has decided are right. Each one lists the
 Python came first; the Rust port was merged later and now passes the same parity scenarios. Both install a command called `sentinel`.
 
 - Keep both, with Python as the reference and Rust following it.
-- Make Rust the main one (single binary, starts in about 0.1 s instead of 1.3 s, which matters for the pi extension's auto-start), and keep Python as a reference or drop it.
+- Make Rust the main one (single binary, starts in about 0.1 s instead of 1.3 s), and keep Python as a reference or drop it.
 - Make Python the main one and drop or freeze the Rust port.
 
 Whatever the choice, the README's quick start and the pi extension's default `SENTINEL_COMMAND` should point at it.
@@ -53,7 +53,3 @@ The extension guesses a state from the prompt and from each tool call and transi
 ## 8. One example config or two?
 
 The Python `init` writes five states, the Rust `init` and `sentinel.yaml.example` ten, and the pi extension expects the ten. Picking one for both would remove a whole class of surprises.
-
-## 9. Auto-start wait
-
-The extension waits 0.8 s once after starting the server. That is long enough for Rust and too short for Python on an M3 Pro (about 1.3 s), so a session that auto-starts the Python server begins without a session chain. Polling `/health` for a few seconds would fix it for both.

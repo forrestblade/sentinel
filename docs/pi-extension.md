@@ -21,7 +21,7 @@ The extension imports only types from pi, so it needs no `npm install` to run. `
 
 | pi event | Extension |
 |---|---|
-| `session_start` | If `/health` does not answer, starts `SENTINEL_COMMAND start` in the background and waits 0.8 s. Then `POST /session` with the session file as `session_id`, so the session gets its own receipt chain. |
+| `session_start` | If `/health` does not answer, starts `SENTINEL_COMMAND start` in the background and polls `/health` for up to 5 s. Then `POST /session` with the session file as `session_id`, so the session gets its own receipt chain. |
 | `input`, `before_agent_start` | Guesses a state from the prompt text (table below). |
 | `agent_start` | `POST /transition` to the guessed state. |
 | `tool_call` | Guesses a state from the tool and its input, transitions to it, then `POST /gate`. A `deny` blocks the call and the reason goes back to the model as the tool result. |
@@ -79,7 +79,7 @@ The extension transitions before it asks `/gate`, so with the ten-state config e
 
 ## Things to know
 
-- Auto-start waits 0.8 s once. The Rust server answers within about 0.1 s on an M3 Pro; the Python server took about 1.3 s there, so a pi session that auto-starts the Python server begins without a session chain and its first calls fail open. Start the Python server yourself first (`sentinel start --daemon`) to avoid that.
+- Auto-start polls `/health` for up to 5 s. The Rust server answered within about 0.1 s on an M3 Pro and the Python server within about 1.3 s. Until 2026-12-12 the extension waited a fixed 0.8 s, which was too short for Python: the session began without its own chain and the first calls failed open.
 - An auto-started server keeps running after pi exits. Stop it with `sentinel stop`.
 - Python and Rust both install a command named `sentinel`. Whichever comes first on `PATH` is the one auto-start runs, unless `SENTINEL_COMMAND` says otherwise.
 
@@ -88,6 +88,7 @@ The extension transitions before it asks `/gate`, so with the ten-state config e
 On 2026-12-12 both servers ran under pi 1.10 with this extension loaded through `-e`, a throwaway agent directory, and a stand-in model on localhost that answers with one tool call:
 
 - Rust server auto-started, ten-state config, prompt "read the README", model calls `read`: session chain `transition → reading`, `gate_allow read`, `post_receipt read`, `transition → idle`, and the chain verified.
+- Python server auto-started (after the polling change), five-state config, prompt "read the README", model calls `read`: session chain `gate_allow read`, `post_receipt read`, no transitions because `reading` is not a state there.
 - Python server started beforehand, five-state config, prompt "plan the approach, no code yet", model calls `write`: `transition → planning`, `gate_deny write`, `transition → idle`; the file was not written and the model got the deny reason as the tool result.
 - Rust server, ten-state config, same prompt and `write`: `transition → planning`, `transition → writing`, `gate_allow write`, `post_receipt write`; the file was written.
 
