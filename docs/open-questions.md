@@ -88,3 +88,11 @@ If the server dies in the middle of writing a receipt, the last line of the chai
 - Skip a cut-off last line when opening the chain, append after it, and let `verify` report it.
 - Move the cut-off line aside to a separate file on start and say so in the log.
 
+## 14. Should the HTTP API require local authentication?
+
+Every route is open to any process that can reach the port, so any local program can get a receipt of its choosing signed, move to any defined state (so to one that allows more tools) or switch the active chain. The pi extension is the only intended caller.
+
+- Leave it, and keep the limit documented ([what receipts prove](receipts.md#what-receipts-do-and-do-not-prove)).
+- A token written next to the keys (mode 0600) at start, read by the extension and required on every request except `/health`. Stops other users, not programs running as the same user.
+- A Unix socket with file permissions instead of TCP. Same limit, and Windows would need another transport.
+- Record the session id in each receipt, so a chain at least cannot be passed off as another session's. Changes the signed format (see question 2 on versioning).

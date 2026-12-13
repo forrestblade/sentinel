@@ -147,10 +147,13 @@ for f in "$D"/receipts.jsonl "$D"/sessions/*/receipts.jsonl; do
 done
 ```
 
-Like `sentinel verify`, it signs over the ten receipt fields only, ignores any other field and refuses a line that gives a receipt field twice (`tests/test_verify_public_script.py` checks that they agree). It follows Python's serialisation, so like `sentinel verify` in Python it rejects receipts the Rust server wrote with non-ASCII text in `tool_name` or `state` (see [Python and Rust](python-and-rust.md#where-they-differ)).
+Like `sentinel verify`, it reads only the ten receipt fields (the signature covers the other nine), ignores any other field and refuses a line that gives a receipt field twice (`tests/test_verify_public_script.py` checks that they agree). It follows Python's serialisation, so like `sentinel verify` in Python it rejects receipts the Rust server wrote with non-ASCII text in `tool_name` or `state` (see [Python and Rust](python-and-rust.md#where-they-differ)).
 
 ## What receipts do and do not prove
 
-- They show that whoever held the private key signed this sequence of events, and that nobody without the key changed it afterwards, except by cutting receipts off the end.
+- They show that the server holding the private key signed this sequence of receipts, and that nobody without the key changed, removed, inserted or reordered receipts afterwards, except by cutting receipts off the end.
+- They do not show that a receipt describes a real tool call. The HTTP API has no authentication: any process on the machine that can reach the port (any local user, any program you run, including the agent's own `bash` tool) can `POST /gate`, `/receipt` or `/transition` with any tool name, input and output, and the server signs the result like any other receipt. It can also switch the active state with `/transition` and the active chain with `/session` and `/session/end`. If `server.host` is set to something other than `127.0.0.1`, the same is true for anyone who can reach that address.
+- Receipts do not name their session and a chain is not tied to one. A whole chain file under `sessions/` can be renamed or copied and passed off as another session's chain; it verifies just the same.
+- So a valid chain is a record of what was sent to the server, signed by the server. It is evidence about the agent only as far as you trust every local process not to have talked to the server ([open question 14](open-questions.md#14-should-the-http-api-require-local-authentication)).
 - The key sits next to the receipts, unencrypted. Anyone who can read `sentinel.key` can write a new valid chain. Copy `sentinel.pub` somewhere else if you want to check chains later against a key that cannot have been swapped.
 - The pi extension fails open: while the server is down, tools run and no receipts are written. A gap in time between receipts is visible; the missing calls are not.

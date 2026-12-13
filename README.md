@@ -100,7 +100,7 @@ sentinel audit [-n 20] [--tool NAME] [--state NAME] [--event NAME]
 
 ## HTTP API
 
-All bodies are JSON.
+All bodies are JSON. There is no authentication: any local process that can reach the port can call every route, including getting any receipt it likes signed and changing the state ([what receipts prove](docs/receipts.md#what-receipts-do-and-do-not-prove)).
 
 | Route | Body | Does |
 |---|---|---|
