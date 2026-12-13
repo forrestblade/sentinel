@@ -72,3 +72,19 @@ Each request now gives up after `SENTINEL_TIMEOUT_MS`, 3000 ms by default, and t
 ## 11. `init --data-dir` does not write the data dir into a new config
 
 Both CLIs write the example config with `data_dir: "~/.config/sentinel/data"` and put the keys under `--data-dir`. With a new config and a different `--data-dir`, `start` then looks for keys in the default place and fails (and the Python server creates the empty default directory before failing). Writing the given `--data-dir` into a newly created config would fix it; the parity tests work around it by writing their own config first.
+
+## 12. Should verify check the line's bytes?
+
+The signature covers the receipt's values, so a few one-byte edits to a line verify: the hex digits of a `\uXXXX` escape in another case (`\u00e9` as `\u00E9`), and the last digit of a 17-digit Python timestamp when both decimals parse to the same float. No signed value changes; the property tests allow exactly these. Only the line differs.
+
+- Leave it: what is signed cannot change.
+- Also require each line to equal its own serialisation byte for byte. Each side would then need the other's exact serialisation to keep verifying the other's chains (today they differ only where [question 2](#2-non-ascii-text-in-signed-fields) already breaks verification).
+
+## 13. What should happen to a receipt cut off by a crash?
+
+If the server dies in the middle of writing a receipt, the last line of the chain is incomplete. Both servers then refuse to start on that chain (`Failed to parse receipt tail`), `verify` and `audit` stop with the same message, and the pi extension carries on without receipts because it fails open.
+
+- Leave it: someone has to look at the file and remove the line by hand.
+- Skip a cut-off last line when opening the chain, append after it, and let `verify` report it.
+- Move the cut-off line aside to a separate file on start and say so in the log.
+
