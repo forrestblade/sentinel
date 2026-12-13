@@ -160,11 +160,11 @@ def find_rust_cli() -> list[str] | None:
     """The Rust binary: $SENTINEL_RUST_BIN, else build target/debug/sentinel with cargo."""
     explicit = os.environ.get("SENTINEL_RUST_BIN")
     if explicit:
-        return [explicit]
+        return [str((REPO_ROOT / explicit).resolve())]
     if shutil.which("cargo") is None:
         return None
     subprocess.run(
-        ["cargo", "build", "--quiet", "--bin", "sentinel"],
+        ["cargo", "build", "--quiet", "--locked", "--bin", "sentinel"],
         cwd=REPO_ROOT, check=True, timeout=900,
     )
     binary = REPO_ROOT / "target" / "debug" / ("sentinel.exe" if os.name == "nt" else "sentinel")
