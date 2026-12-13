@@ -245,6 +245,36 @@ fn stop(config_path: PathBuf) -> Result<(), String> {
     Ok(())
 }
 
+/// The PID in the PID file, or None if it is not a positive integer.
+/// PID 0 would signal the whole process group.
+fn read_pid(pid_path: &std::path::Path) -> Option<u32> {
+    let text = String::from_utf8_lossy(&fs::read(pid_path).ok()?)
+        .trim()
+        .to_string();
+    text.parse::<u32>().ok().filter(|pid| *pid > 0)
+}
+
+/// Whether a process with this PID exists, as the Python CLI checks it.
+fn is_process_running(pid: u32) -> bool {
+    let pid = pid.to_string();
+    let output = if cfg!(windows) {
+        std::process::Command::new("tasklist")
+            .args(["/NH", "/FI", &format!("PID eq {pid}")])
+            .output()
+    } else {
+        std::process::Command::new("kill")
+            .args(["-0", pid.as_str()])
+            .output()
+    };
+    match output {
+        Ok(output) if cfg!(windows) => {
+            String::from_utf8_lossy(&output.stdout).contains(pid.as_str())
+        }
+        Ok(output) => output.status.success(),
+        Err(_) => false,
+    }
+}
+
 fn terminate_process(pid: u32) -> Result<(), String> {
     let pid = pid.to_string();
     let mut command = if cfg!(windows) {
@@ -278,13 +308,14 @@ fn status(config_path: PathBuf) -> Result<(), String> {
 
     let pid_path = data_dir.join("sentinel.pid");
     if pid_path.exists() {
-        let pid = fs::read_to_string(&pid_path).unwrap_or_default();
-        println!(
-            "Server: running/stale PID ({}) on {}:{}",
-            pid.trim(),
-            config.server.host,
-            config.server.port
-        );
+        match read_pid(&pid_path) {
+            None => println!("Server: not running (invalid PID file)"),
+            Some(pid) if is_process_running(pid) => println!(
+                "Server: running (PID {pid}) on {}:{}",
+                config.server.host, config.server.port
+            ),
+            Some(_) => println!("Server: not running (stale PID)"),
+        }
     } else {
         println!("Server: not running");
     }

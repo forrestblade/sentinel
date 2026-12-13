@@ -356,6 +356,31 @@ fn stop_with_stale_pid_reports_not_running_and_removes_pid_file() {
     assert!(!pid_path.exists());
 }
 
+/// `status` says whether the PID in the PID file is alive, as the Python CLI
+/// does; after Ctrl+C on a foreground server the file is left behind.
+#[test]
+fn status_tells_a_live_pid_from_a_stale_or_invalid_one() {
+    let own = std::process::id().to_string();
+    for (pid, expected) in [
+        (own.as_str(), format!("Server: running (PID {own})")),
+        ("99999999", "Server: not running (stale PID)".to_string()),
+        ("abc", "Server: not running (invalid PID file)".to_string()),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let config_path = write_config(&dir);
+        let config = load_config(&config_path).unwrap();
+        let data_dir = std::path::PathBuf::from(&config.server.data_dir);
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(data_dir.join("sentinel.pid"), pid).unwrap();
+
+        bin()
+            .args(["--config", config_path.to_str().unwrap(), "status"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(expected));
+    }
+}
+
 /// A PID file that does not hold a positive integer is reported, not taken
 /// for a stale one. PID 0 must never reach `kill`: `kill -TERM 0` signals the
 /// whole process group, the test runner's included.
