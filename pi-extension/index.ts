@@ -46,6 +46,16 @@ async function healthy(signal?: AbortSignal) {
   }
 }
 
+// The Rust server answers within ~0.1 s; the Python one needs ~1.3 s on an M3 Pro.
+async function waitHealthy(timeoutMs = 5000, stepMs = 100) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await healthy()) return true;
+    await new Promise((resolve) => setTimeout(resolve, stepMs));
+  }
+  return healthy();
+}
+
 function startSentinel() {
   const args = SENTINEL_CONFIG ? ["--config", SENTINEL_CONFIG, "start"] : ["start"];
   const child = spawn(SENTINEL_COMMAND, args, {
@@ -209,12 +219,13 @@ export default function (pi: ExtensionAPI) {
   }
 
   pi.on("session_start", async (event, ctx) => {
+    let startedNow = false;
     if (!(await healthy())) {
       started = startSentinel();
-      if (started) await new Promise((resolve) => setTimeout(resolve, 800));
+      startedNow = started;
     }
 
-    if (await healthy()) {
+    if (await waitHealthy(startedNow ? 5000 : 0)) {
       warnedDown = false;
       try {
         await registerSession(ctx, event.reason);
