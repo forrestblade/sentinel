@@ -35,6 +35,45 @@ def _is_process_running(pid: int) -> bool:
         return False
 
 
+class _UserError(Exception):
+    """A problem with the user's files, printed as one line with exit code 1."""
+
+
+def _read_pid(pid_path: Path) -> int | None:
+    """The PID in the PID file, or None if it is not a positive integer.
+
+    PID 0 or a negative PID would signal a whole process group."""
+    text = pid_path.read_text(errors="replace").strip()
+    if text.isascii() and text.isdigit() and int(text) > 0:
+        return int(text)
+    return None
+
+
+def _load_keys(key_dir: Path):
+    try:
+        private_key = load_private_key(key_dir / "sentinel.key")
+    except (OSError, ValueError, TypeError) as e:
+        raise _UserError(f"Failed to read private key: {e}") from e
+    try:
+        public_key = load_public_key(key_dir / "sentinel.pub")
+    except (OSError, ValueError, TypeError) as e:
+        raise _UserError(f"Failed to read public key: {e}") from e
+    return private_key, public_key
+
+
+def _read_state(state_path: Path) -> dict:
+    try:
+        state = json.loads(state_path.read_text())
+        if not isinstance(state, dict):
+            raise ValueError("not a JSON object")
+        for field in ("current", "transition_count"):
+            if field not in state:
+                raise ValueError(f"missing field '{field}'")
+    except (OSError, ValueError) as e:
+        raise _UserError(f"Failed to read state: {state_path}: {e}") from e
+    return state
+
+
 def _terminate_process(pid: int) -> None:
     if os.name == "nt":
         subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], check=True,
@@ -97,7 +136,7 @@ class _Group(click.Group):
     def invoke(self, ctx: click.Context):
         try:
             return super().invoke(ctx)
-        except (ConfigError, ChainError) as e:
+        except (ConfigError, ChainError, _UserError) as e:
             click.echo(str(e), err=True)
             sys.exit(1)
 
@@ -159,8 +198,8 @@ def start(ctx: click.Context, host: str | None, port: int | None, daemon: bool) 
     pid_path = config.server.data_dir / "sentinel.pid"
 
     if pid_path.exists():
-        pid = int(pid_path.read_text().strip())
-        if _is_process_running(pid):
+        pid = _read_pid(pid_path)
+        if pid is not None and _is_process_running(pid):
             click.echo(f"Sentinel already running (PID {pid})", err=True)
             sys.exit(1)
         pid_path.unlink()
@@ -197,7 +236,11 @@ def stop(ctx: click.Context) -> None:
         click.echo("Sentinel is not running (no PID file).")
         return
 
-    pid = int(pid_path.read_text().strip())
+    pid = _read_pid(pid_path)
+    if pid is None:
+        text = pid_path.read_text(errors="replace").strip()
+        pid_path.unlink()
+        raise _UserError(f'Invalid PID in PID file: "{text}" (removed the file)')
     try:
         _terminate_process(pid)
         click.echo(f"Sentinel stopped (PID {pid}).")
@@ -223,8 +266,10 @@ def status(ctx: click.Context) -> None:
     # Server status
     pid_path = data_dir / "sentinel.pid"
     if pid_path.exists():
-        pid = int(pid_path.read_text().strip())
-        if _is_process_running(pid):
+        pid = _read_pid(pid_path)
+        if pid is None:
+            click.echo("Server: not running (invalid PID file)")
+        elif _is_process_running(pid):
             click.echo(f"Server: running (PID {pid}) on {config.server.host}:{config.server.port}")
         else:
             click.echo("Server: not running (stale PID)")
@@ -234,7 +279,7 @@ def status(ctx: click.Context) -> None:
     # FSM state
     state_path = data_dir / "state.json"
     if state_path.exists():
-        state = json.loads(state_path.read_text())
+        state = _read_state(state_path)
         click.echo(f"State:  {state['current']}")
         if state.get("previous"):
             click.echo(f"  Previous: {state['previous']}")
@@ -263,7 +308,7 @@ def state(ctx: click.Context) -> None:
         click.echo("FSM not initialized.")
         return
 
-    fsm_state = json.loads(state_path.read_text())
+    fsm_state = _read_state(state_path)
     state_config = config.fsm.states.get(fsm_state["current"])
 
     click.echo(f"Current state: {fsm_state['current']}")
@@ -323,9 +368,7 @@ def verify(ctx: click.Context) -> None:
         click.echo("No receipt chain found.")
         return
 
-    key_dir = data_dir / "keys"
-    private_key = load_private_key(key_dir / "sentinel.key")
-    public_key = load_public_key(key_dir / "sentinel.pub")
+    private_key, public_key = _load_keys(data_dir / "keys")
 
     chain = ReceiptChain(chain_path, private_key, public_key)
     valid, last_seq, msg = chain.verify_chain()
@@ -355,9 +398,7 @@ def audit(ctx: click.Context, tool_name: str | None, state_filter: str | None,
         click.echo("No receipts.")
         return
 
-    key_dir = data_dir / "keys"
-    private_key = load_private_key(key_dir / "sentinel.key")
-    public_key = load_public_key(key_dir / "sentinel.pub")
+    private_key, public_key = _load_keys(data_dir / "keys")
 
     chain = ReceiptChain(chain_path, private_key, public_key)
     receipts = chain.get_receipts(tool_name=tool_name, state=state_filter, event=event, limit=limit)
