@@ -96,3 +96,19 @@ Every route is open to any process that can reach the port, so any local program
 - A token written next to the keys (mode 0600) at start, read by the extension and required on every request except `/health`. Stops other users, not programs running as the same user.
 - A Unix socket with file permissions instead of TCP. Same limit, and Windows would need another transport.
 - Record the session id in each receipt, so a chain at least cannot be passed off as another session's. Changes the signed format (see question 2 on versioning).
+
+## 15. What range and order may `seq` have?
+
+`seq` is signed, but neither verifier checks it against the receipt's position: a chain whose receipts carry seq 7, 7 and 100, correctly linked and signed, verifies. `sentinel verify` counts the receipts it checked, so it says 3; its `CHAIN BROKEN at seq N` line still prints the last good seq plus one, which is the failing line's position only in a chain numbered from 0 without gaps. The range differs too: Python accepts any integer, so it verifies and appends after a receipt with seq 2^63, while Rust reads seq as a signed 64-bit number and refuses that chain (`Failed to parse receipt tail`). Both accept negative seqs.
+
+- Leave it: only a holder of the private key can write such a chain.
+- Require seq 0, 1, 2, ... in order in both verifiers, and report the line number, not seq, when it breaks.
+- Limit seq to 0 through 2^63 - 1 in Python, as Rust has it.
+
+## 16. What if two writers append to one chain?
+
+Each server reads the chain's last receipt once, when it opens the chain, and links every later receipt to what it wrote itself. Two writers on one file (two servers on the same data dir, or a CLI and a server) therefore both link to the same receipt, and from the second one on `verify` reports the chain broken. Python takes a file lock for each write, which keeps lines whole but does not re-read the tail; Rust takes no lock. Python's `sentinel start` refuses while `sentinel.pid` names a live process. Rust's `sentinel start` does not check: it writes its own PID over the file, so a second Rust server on another port runs on the same chain, and a second one on the same port fails to bind and then deletes the running server's PID file on its way out (seen on 2026-12-13).
+
+- Leave it, and say in the docs that one data dir has one server.
+- Lock the chain file for the whole append and re-read the tail under the lock, in both.
+- Refuse to start when another live server's PID file is in the data dir.
