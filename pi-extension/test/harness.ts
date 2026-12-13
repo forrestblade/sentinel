@@ -25,7 +25,18 @@ export function fakeSentinel(route: Route) {
       return new Promise<Response>((_resolve, reject) => {
         const signal = init?.signal;
         if (signal?.aborted) return reject(signal.reason);
-        signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+        // A real hung socket keeps the event loop alive; the extension's
+        // AbortSignal.timeout does not (its timer is unref'd). Without this,
+        // Node 22's test runner sees an empty loop and cancels the test.
+        const open = setInterval(() => {}, 60_000);
+        signal?.addEventListener(
+          "abort",
+          () => {
+            clearInterval(open);
+            reject(signal.reason);
+          },
+          { once: true },
+        );
       });
     }
     const body = reply.text ?? JSON.stringify(reply.json ?? {});
