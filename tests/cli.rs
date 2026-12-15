@@ -23,6 +23,15 @@ fn bin() -> Command {
 /// broken binary would pass to `kill`.
 #[cfg(unix)]
 fn path_with_fake_kill(dir: &TempDir) -> (std::ffi::OsString, std::path::PathBuf) {
+    path_with_fake_kill_exiting(dir, "exit 1")
+}
+
+/// As `path_with_fake_kill`, with `exit` as the script's last line.
+#[cfg(unix)]
+fn path_with_fake_kill_exiting(
+    dir: &TempDir,
+    exit: &str,
+) -> (std::ffi::OsString, std::path::PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     let bin_dir = dir.path().join("fake-bin");
     fs::create_dir_all(&bin_dir).unwrap();
@@ -30,7 +39,7 @@ fn path_with_fake_kill(dir: &TempDir) -> (std::ffi::OsString, std::path::PathBuf
     let script = bin_dir.join("kill");
     fs::write(
         &script,
-        format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n", log.display()),
+        format!("#!/bin/sh\necho \"$@\" >> '{}'\n{exit}\n", log.display()),
     )
     .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
@@ -39,6 +48,57 @@ fn path_with_fake_kill(dir: &TempDir) -> (std::ffi::OsString, std::path::PathBuf
         &std::env::var_os("PATH").unwrap_or_default(),
     ));
     (std::env::join_paths(paths).unwrap(), log)
+}
+
+/// A live process that is not Sentinel, as after a reboot hands the PID in
+/// a stale PID file to another program. Killed when dropped.
+#[cfg(unix)]
+struct Bystander(std::process::Child);
+
+#[cfg(unix)]
+impl Bystander {
+    fn sleep() -> Self {
+        Bystander(
+            std::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    /// A shell script named `sentinel`, run as `sentinel start`: what a
+    /// server's command line looks like, without serving anything.
+    fn fake_server(dir: &TempDir) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let bin_dir = dir.path().join("fake-server");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let script = bin_dir.join("sentinel");
+        fs::write(&script, "#!/bin/sh\nwhile :; do sleep 1; done\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let child = std::process::Command::new(&script)
+            .args(["--config", "x.yaml", "start"])
+            .spawn()
+            .unwrap();
+        // Until the shell has started, the command line is not yet its own.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        Bystander(child)
+    }
+
+    fn pid(&self) -> String {
+        self.0.id().to_string()
+    }
+
+    fn alive(&mut self) -> bool {
+        self.0.try_wait().unwrap().is_none()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Bystander {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 fn write_config(dir: &TempDir) -> std::path::PathBuf {
@@ -385,10 +445,18 @@ fn stop_with_stale_pid_reports_not_running_and_removes_pid_file() {
 /// `status` says whether the PID in the PID file is alive, as the Python CLI
 /// does; after Ctrl+C on a foreground server the file is left behind.
 #[test]
+#[cfg(unix)]
 fn status_tells_a_live_pid_from_a_stale_or_invalid_one() {
-    let own = std::process::id().to_string();
+    let server_dir = TempDir::new().unwrap();
+    let server = Bystander::fake_server(&server_dir);
+    let bystander = Bystander::sleep();
+    let (live, other) = (server.pid(), bystander.pid());
     for (pid, expected) in [
-        (own.as_str(), format!("Server: running (PID {own})")),
+        (live.as_str(), format!("Server: running (PID {live})")),
+        (
+            other.as_str(),
+            format!("Server: not running (stale PID; PID {other} is now \"sleep\")"),
+        ),
         ("99999999", "Server: not running (stale PID)".to_string()),
         ("abc", "Server: not running (invalid PID file)".to_string()),
     ] {
@@ -410,6 +478,7 @@ fn status_tells_a_live_pid_from_a_stale_or_invalid_one() {
 /// A second `start` on the same data dir is refused, as in Python, and leaves
 /// the running server's PID file alone; before, it wrote its own PID over it
 /// and, when the port was taken, deleted the file on its way out.
+#[cfg(unix)]
 #[test]
 fn start_refuses_while_the_pid_file_names_a_live_process() {
     let dir = TempDir::new().unwrap();
@@ -418,7 +487,8 @@ fn start_refuses_while_the_pid_file_names_a_live_process() {
     let data_dir = std::path::PathBuf::from(&config.server.data_dir);
     fs::create_dir_all(&data_dir).unwrap();
     let pid_path = data_dir.join("sentinel.pid");
-    let own = std::process::id().to_string();
+    let server = Bystander::fake_server(&dir);
+    let own = server.pid();
     fs::write(&pid_path, &own).unwrap();
 
     // Without the check the server would start and serve until killed.
@@ -431,6 +501,87 @@ fn start_refuses_while_the_pid_file_names_a_live_process() {
             "Sentinel already running (PID {own})"
         )));
     assert_eq!(fs::read_to_string(&pid_path).unwrap(), own);
+}
+
+/// After a reboot the PID in a stale PID file can belong to another program;
+/// `start` takes the file for stale instead of refusing. The port is taken,
+/// so the server stops at the bind instead of serving.
+#[cfg(unix)]
+#[test]
+fn start_replaces_a_pid_file_naming_another_program() {
+    let dir = TempDir::new().unwrap();
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let config_path = write_config_with_port(&dir, port);
+    let config = load_config(&config_path).unwrap();
+    let data_dir = std::path::PathBuf::from(&config.server.data_dir);
+    fs::create_dir_all(&data_dir).unwrap();
+    generate_keypair(&data_dir.join("keys")).unwrap();
+    let mut bystander = Bystander::sleep();
+    fs::write(data_dir.join("sentinel.pid"), bystander.pid()).unwrap();
+
+    bin()
+        .args(["--config", config_path.to_str().unwrap(), "start"])
+        .timeout(std::time::Duration::from_secs(10))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("already running").not());
+    assert!(bystander.alive());
+}
+
+/// `stop` signals only a Sentinel server. A PID that now belongs to another
+/// program (after a reboot, say) is left alone and the stale file removed.
+#[cfg(unix)]
+#[test]
+fn stop_leaves_another_program_with_the_pid_alone() {
+    let dir = TempDir::new().unwrap();
+    let config_path = write_config(&dir);
+    let config = load_config(&config_path).unwrap();
+    let data_dir = std::path::PathBuf::from(&config.server.data_dir);
+    fs::create_dir_all(&data_dir).unwrap();
+    let pid_path = data_dir.join("sentinel.pid");
+    let mut bystander = Bystander::sleep();
+    let pid = bystander.pid();
+    fs::write(&pid_path, &pid).unwrap();
+
+    bin()
+        .args(["--config", config_path.to_str().unwrap(), "stop"])
+        .assert()
+        .success()
+        .stdout(format!(
+            "Sentinel was not running (stale PID file; PID {pid} is now \"sleep\", left alone).\n"
+        ));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(bystander.alive(), "stop signalled another program");
+    assert!(!pid_path.exists());
+}
+
+/// A process run as `sentinel ... start` is taken for the server and gets
+/// SIGTERM, through a fake `kill` (that reports every process alive) so
+/// nothing real is signalled.
+#[cfg(unix)]
+#[test]
+fn stop_signals_a_process_run_as_sentinel_start() {
+    let dir = TempDir::new().unwrap();
+    let (path, kill_log) = path_with_fake_kill_exiting(&dir, "exit 0");
+    let config_path = write_config(&dir);
+    let config = load_config(&config_path).unwrap();
+    let data_dir = std::path::PathBuf::from(&config.server.data_dir);
+    fs::create_dir_all(&data_dir).unwrap();
+    let server = Bystander::fake_server(&dir);
+    let pid = server.pid();
+    fs::write(data_dir.join("sentinel.pid"), &pid).unwrap();
+
+    bin()
+        .env("PATH", path)
+        .args(["--config", config_path.to_str().unwrap(), "stop"])
+        .assert()
+        .success()
+        .stdout(format!("Sentinel stopped (PID {pid}).\n"));
+    assert_eq!(
+        fs::read_to_string(&kill_log).unwrap(),
+        format!("-0 {pid}\n-TERM {pid}\n")
+    );
 }
 
 /// A PID file that does not hold a positive integer is reported, not taken
@@ -474,8 +625,8 @@ fn stop_refuses_an_invalid_pid_and_removes_the_pid_file() {
     }
 }
 
-/// The largest PID a pid_t holds still goes to `kill`; the fake one fails,
-/// so it reads as a stale file. This also shows the fake `kill` is used.
+/// The largest PID a pid_t holds still goes to `kill -0`; the fake one
+/// fails, so it reads as a stale file and is never sent SIGTERM.
 #[cfg(unix)]
 #[test]
 fn stop_passes_the_largest_pid_to_kill() {
@@ -493,7 +644,7 @@ fn stop_passes_the_largest_pid_to_kill() {
         .assert()
         .success()
         .stdout(predicate::str::contains("stale PID file"));
-    assert_eq!(fs::read_to_string(&kill_log).unwrap(), "-TERM 2147483647\n");
+    assert_eq!(fs::read_to_string(&kill_log).unwrap(), "-0 2147483647\n");
 }
 
 /// `status` reads the PID file the same way as `stop` (and `start`): a

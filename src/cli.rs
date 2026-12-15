@@ -190,8 +190,8 @@ fn start(config_path: PathBuf, host: Option<String>, port: Option<u16>) -> Resul
     let bind_port = port.unwrap_or(config.server.port);
     let data_dir = PathBuf::from(&config.server.data_dir);
     fs::create_dir_all(&data_dir).map_err(|error| error.to_string())?;
-    if let Some(pid) =
-        read_pid(&data_dir.join("sentinel.pid")).filter(|pid| is_process_running(*pid))
+    if let Some(pid) = read_pid(&data_dir.join("sentinel.pid"))
+        .filter(|pid| matches!(server_check(*pid), ServerCheck::Sentinel))
     {
         return Err(format!("Sentinel already running (PID {pid})"));
     }
@@ -233,18 +233,26 @@ fn stop(config_path: PathBuf) -> Result<(), String> {
         .trim()
         .to_string();
     let pid = parse_pid(&text);
-    let result = pid.map(terminate_process);
+    let check = pid.map(server_check);
+    let result = match check {
+        Some(ServerCheck::Sentinel) => pid.map(terminate_process),
+        _ => None,
+    };
     if pid_path.exists() {
         fs::remove_file(&pid_path).map_err(|error| error.to_string())?;
     }
-    let (Some(pid), Some(result)) = (pid, result) else {
+    let (Some(pid), Some(check)) = (pid, check) else {
         return Err(format!(
             "Invalid PID in PID file: \"{text}\" (removed the file)"
         ));
     };
-    match result {
-        Ok(()) => println!("Sentinel stopped (PID {pid})."),
-        Err(_) => println!("Sentinel was not running (stale PID file)."),
+    match (check, result) {
+        (ServerCheck::Sentinel, Some(Ok(()))) => println!("Sentinel stopped (PID {pid})."),
+        (ServerCheck::Other(program), _) => println!(
+            "Sentinel was not running (stale PID file; PID {pid} is now {}, left alone).",
+            describe(&program)
+        ),
+        _ => println!("Sentinel was not running (stale PID file)."),
     }
     Ok(())
 }
@@ -263,6 +271,74 @@ fn read_pid(pid_path: &std::path::Path) -> Option<i32> {
 /// fits u32 but not i32 is refused too.
 fn parse_pid(text: &str) -> Option<i32> {
     text.parse::<i32>().ok().filter(|pid| *pid > 0)
+}
+
+/// What holds a PID from the PID file. After a reboot the PID can belong to
+/// any program, so only a process run as `sentinel ... start` (or Python's
+/// `sentinel.cli ... start`) counts as the server.
+enum ServerCheck {
+    /// No process we may signal has the PID.
+    Gone,
+    Sentinel,
+    /// Another program, by name, or None when its command line is unreadable.
+    Other(Option<String>),
+}
+
+fn server_check(pid: i32) -> ServerCheck {
+    if !is_process_running(pid) {
+        return ServerCheck::Gone;
+    }
+    if cfg!(windows) {
+        // tasklist does not show command lines; Windows keeps the old check.
+        return ServerCheck::Sentinel;
+    }
+    match process_args(pid) {
+        Some(args) if is_server_command(&args) => ServerCheck::Sentinel,
+        Some(args) => ServerCheck::Other(args.first().map(|arg| program_name(arg).to_string())),
+        None => ServerCheck::Other(None),
+    }
+}
+
+fn describe(program: &Option<String>) -> String {
+    match program {
+        Some(name) => format!("\"{name}\""),
+        None => "a program whose command line could not be read".to_string(),
+    }
+}
+
+/// The command line of a process: /proc on Linux, `ps` elsewhere (split on
+/// spaces there, which only the program name and `start` need to survive).
+fn process_args(pid: i32) -> Option<Vec<String>> {
+    if let Ok(bytes) = fs::read(format!("/proc/{pid}/cmdline")) {
+        let args: Vec<String> = bytes
+            .split(|byte| *byte == 0)
+            .filter(|arg| !arg.is_empty())
+            .map(|arg| String::from_utf8_lossy(arg).into_owned())
+            .collect();
+        return (!args.is_empty()).then_some(args);
+    }
+    let output = std::process::Command::new("ps")
+        .args(["-o", "args=", "-p", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let args: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+    (output.status.success() && !args.is_empty()).then_some(args)
+}
+
+fn program_name(arg: &str) -> &str {
+    arg.rsplit(['/', '\\']).next().unwrap_or(arg)
+}
+
+/// `sentinel ... start` (Rust, or Python's console script run by its
+/// interpreter) or `python -m sentinel.cli ... start` (Python's --daemon).
+fn is_server_command(args: &[String]) -> bool {
+    args.iter()
+        .position(|arg| {
+            matches!(program_name(arg), "sentinel" | "sentinel.exe") || arg == "sentinel.cli"
+        })
+        .is_some_and(|at| args[at + 1..].iter().any(|arg| arg == "start"))
 }
 
 /// Whether a process with this PID exists, as the Python CLI checks it.
@@ -319,13 +395,17 @@ fn status(config_path: PathBuf) -> Result<(), String> {
 
     let pid_path = data_dir.join("sentinel.pid");
     if pid_path.exists() {
-        match read_pid(&pid_path) {
+        match read_pid(&pid_path).map(|pid| (pid, server_check(pid))) {
             None => println!("Server: not running (invalid PID file)"),
-            Some(pid) if is_process_running(pid) => println!(
+            Some((pid, ServerCheck::Sentinel)) => println!(
                 "Server: running (PID {pid}) on {}:{}",
                 config.server.host, config.server.port
             ),
-            Some(_) => println!("Server: not running (stale PID)"),
+            Some((pid, ServerCheck::Other(program))) => println!(
+                "Server: not running (stale PID; PID {pid} is now {})",
+                describe(&program)
+            ),
+            Some((_, ServerCheck::Gone)) => println!("Server: not running (stale PID)"),
         }
     } else {
         println!("Server: not running");
