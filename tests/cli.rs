@@ -17,6 +17,30 @@ fn bin() -> Command {
     Command::cargo_bin("sentinel").unwrap()
 }
 
+/// A PATH whose first directory holds a `kill` that only writes its
+/// arguments to `kill.log` in `dir` and fails, as for a missing process. A
+/// test of a bad PID file then never signals a real process, whatever a
+/// broken binary would pass to `kill`.
+#[cfg(unix)]
+fn path_with_fake_kill(dir: &TempDir) -> (std::ffi::OsString, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin_dir = dir.path().join("fake-bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let log = dir.path().join("kill.log");
+    let script = bin_dir.join("kill");
+    fs::write(
+        &script,
+        format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n", log.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut paths = vec![bin_dir];
+    paths.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    (std::env::join_paths(paths).unwrap(), log)
+}
+
 fn write_config(dir: &TempDir) -> std::path::PathBuf {
     write_config_with_port(dir, 9800)
 }
@@ -411,11 +435,14 @@ fn start_refuses_while_the_pid_file_names_a_live_process() {
 
 /// A PID file that does not hold a positive integer is reported, not taken
 /// for a stale one. PID 0 must never reach `kill`: `kill -TERM 0` signals the
-/// whole process group, the test runner's included.
+/// whole process group, the test runner's included. A fake `kill` stands in,
+/// so a broken binary fails the test instead of signalling anything.
+#[cfg(unix)]
 #[test]
 fn stop_refuses_an_invalid_pid_and_removes_the_pid_file() {
     for pid in ["abc", "0", "-5", "", "1.5"] {
         let dir = TempDir::new().unwrap();
+        let (path, kill_log) = path_with_fake_kill(&dir);
         let config_path = write_config(&dir);
         let config = load_config(&config_path).unwrap();
         let data_dir = std::path::PathBuf::from(&config.server.data_dir);
@@ -424,6 +451,7 @@ fn stop_refuses_an_invalid_pid_and_removes_the_pid_file() {
         fs::write(&pid_path, format!("{pid}\n")).unwrap();
 
         bin()
+            .env("PATH", path)
             .args(["--config", config_path.to_str().unwrap(), "stop"])
             .assert()
             .failure()
@@ -431,6 +459,7 @@ fn stop_refuses_an_invalid_pid_and_removes_the_pid_file() {
                 "Invalid PID in PID file: \"{pid}\""
             )));
         assert!(!pid_path.exists(), "{pid}");
+        assert!(!kill_log.exists(), "{pid}: kill was called");
     }
 }
 
