@@ -440,7 +440,18 @@ fn start_refuses_while_the_pid_file_names_a_live_process() {
 #[cfg(unix)]
 #[test]
 fn stop_refuses_an_invalid_pid_and_removes_the_pid_file() {
-    for pid in ["abc", "0", "-5", "", "1.5"] {
+    // 4294967295 and 4294967294 are -1 and -2 as a pid_t: Linux `kill`
+    // would signal every process the user owns, or process group 2.
+    for pid in [
+        "abc",
+        "0",
+        "-5",
+        "",
+        "1.5",
+        "2147483648",
+        "4294967294",
+        "4294967295",
+    ] {
         let dir = TempDir::new().unwrap();
         let (path, kill_log) = path_with_fake_kill(&dir);
         let config_path = write_config(&dir);
@@ -459,6 +470,54 @@ fn stop_refuses_an_invalid_pid_and_removes_the_pid_file() {
                 "Invalid PID in PID file: \"{pid}\""
             )));
         assert!(!pid_path.exists(), "{pid}");
+        assert!(!kill_log.exists(), "{pid}: kill was called");
+    }
+}
+
+/// The largest PID a pid_t holds still goes to `kill`; the fake one fails,
+/// so it reads as a stale file. This also shows the fake `kill` is used.
+#[cfg(unix)]
+#[test]
+fn stop_passes_the_largest_pid_to_kill() {
+    let dir = TempDir::new().unwrap();
+    let (path, kill_log) = path_with_fake_kill(&dir);
+    let config_path = write_config(&dir);
+    let config = load_config(&config_path).unwrap();
+    let data_dir = std::path::PathBuf::from(&config.server.data_dir);
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::write(data_dir.join("sentinel.pid"), "2147483647\n").unwrap();
+
+    bin()
+        .env("PATH", path)
+        .args(["--config", config_path.to_str().unwrap(), "stop"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("stale PID file"));
+    assert_eq!(fs::read_to_string(&kill_log).unwrap(), "-TERM 2147483647\n");
+}
+
+/// `status` reads the PID file the same way as `stop` (and `start`): a
+/// number outside pid_t is invalid and never reaches `kill -0`.
+#[cfg(unix)]
+#[test]
+fn status_treats_an_out_of_range_pid_as_invalid() {
+    for pid in ["2147483648", "4294967295"] {
+        let dir = TempDir::new().unwrap();
+        let (path, kill_log) = path_with_fake_kill(&dir);
+        let config_path = write_config(&dir);
+        let config = load_config(&config_path).unwrap();
+        let data_dir = std::path::PathBuf::from(&config.server.data_dir);
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(data_dir.join("sentinel.pid"), pid).unwrap();
+
+        bin()
+            .env("PATH", path)
+            .args(["--config", config_path.to_str().unwrap(), "status"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(
+                "Server: not running (invalid PID file)",
+            ));
         assert!(!kill_log.exists(), "{pid}: kill was called");
     }
 }

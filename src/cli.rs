@@ -232,8 +232,7 @@ fn stop(config_path: PathBuf) -> Result<(), String> {
     let text = String::from_utf8_lossy(&fs::read(&pid_path).map_err(|error| error.to_string())?)
         .trim()
         .to_string();
-    // PID 0 would signal the whole process group.
-    let pid = text.parse::<u32>().ok().filter(|pid| *pid > 0);
+    let pid = parse_pid(&text);
     let result = pid.map(terminate_process);
     if pid_path.exists() {
         fs::remove_file(&pid_path).map_err(|error| error.to_string())?;
@@ -251,16 +250,23 @@ fn stop(config_path: PathBuf) -> Result<(), String> {
 }
 
 /// The PID in the PID file, or None if it is not a positive integer.
-/// PID 0 would signal the whole process group.
-fn read_pid(pid_path: &std::path::Path) -> Option<u32> {
+fn read_pid(pid_path: &std::path::Path) -> Option<i32> {
     let text = String::from_utf8_lossy(&fs::read(pid_path).ok()?)
         .trim()
         .to_string();
-    text.parse::<u32>().ok().filter(|pid| *pid > 0)
+    parse_pid(&text)
+}
+
+/// A PID from the PID file's text, or None unless it is a positive pid_t.
+/// `kill` treats 0 as the process group and negative numbers as groups or
+/// every process; Linux `kill` turns 4294967295 into -1, so a number that
+/// fits u32 but not i32 is refused too.
+fn parse_pid(text: &str) -> Option<i32> {
+    text.parse::<i32>().ok().filter(|pid| *pid > 0)
 }
 
 /// Whether a process with this PID exists, as the Python CLI checks it.
-fn is_process_running(pid: u32) -> bool {
+fn is_process_running(pid: i32) -> bool {
     let pid = pid.to_string();
     let output = if cfg!(windows) {
         std::process::Command::new("tasklist")
@@ -280,7 +286,7 @@ fn is_process_running(pid: u32) -> bool {
     }
 }
 
-fn terminate_process(pid: u32) -> Result<(), String> {
+fn terminate_process(pid: i32) -> Result<(), String> {
     let pid = pid.to_string();
     let mut command = if cfg!(windows) {
         let mut command = std::process::Command::new("taskkill");
