@@ -55,6 +55,22 @@ fn path_with_fake_kill_exiting(
 #[cfg(unix)]
 struct Bystander(std::process::Child);
 
+/// A shell script that runs until killed.
+#[cfg(unix)]
+const LOOP: &str = "while :; do sleep 1; done";
+
+/// The line `stop` prints when the PID belongs to a program that does not
+/// look like Sentinel: it may be a renamed server, so nothing is touched.
+#[cfg(unix)]
+fn left_alone(pid: &str, program: &str, pid_path: &std::path::Path) -> String {
+    format!(
+        "Sentinel may still be running: PID {pid} is {program}, which does not look like a \
+         Sentinel server. Left it and the PID file alone; delete {} if no Sentinel server is \
+         running.\n",
+        pid_path.display()
+    )
+}
+
 #[cfg(unix)]
 impl Bystander {
     fn sleep() -> Self {
@@ -66,17 +82,19 @@ impl Bystander {
         )
     }
 
-    /// A shell script named `sentinel`, run as `sentinel start`: what a
-    /// server's command line looks like, without serving anything.
-    fn fake_server(dir: &TempDir) -> Self {
-        use std::os::unix::fs::PermissionsExt;
-        let bin_dir = dir.path().join("fake-server");
-        fs::create_dir_all(&bin_dir).unwrap();
-        let script = bin_dir.join("sentinel");
-        fs::write(&script, "#!/bin/sh\nwhile :; do sleep 1; done\n").unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        let child = std::process::Command::new(&script)
-            .args(["--config", "x.yaml", "start"])
+    /// A shell run as `sentinel ... start`: what a server's command line
+    /// looks like, without serving anything.
+    fn fake_server() -> Self {
+        Self::posing_as("sentinel", &["-c", LOOP, "--config", "x.yaml", "start"])
+    }
+
+    /// `/bin/sh` with `arg0` as its argv[0] and `args` after it, so the
+    /// process's command line is exactly `arg0 args...`.
+    fn posing_as(arg0: &str, args: &[&str]) -> Self {
+        use std::os::unix::process::CommandExt;
+        let child = std::process::Command::new("/bin/sh")
+            .arg0(arg0)
+            .args(args)
             .spawn()
             .unwrap();
         // Until the shell has started, the command line is not yet its own.
@@ -447,15 +465,17 @@ fn stop_with_stale_pid_reports_not_running_and_removes_pid_file() {
 #[test]
 #[cfg(unix)]
 fn status_tells_a_live_pid_from_a_stale_or_invalid_one() {
-    let server_dir = TempDir::new().unwrap();
-    let server = Bystander::fake_server(&server_dir);
+    let server = Bystander::fake_server();
     let bystander = Bystander::sleep();
     let (live, other) = (server.pid(), bystander.pid());
     for (pid, expected) in [
         (live.as_str(), format!("Server: running (PID {live})")),
         (
             other.as_str(),
-            format!("Server: not running (stale PID; PID {other} is now \"sleep\")"),
+            format!(
+                "Server: unknown (PID {other} is \"sleep\", which does not look like a Sentinel \
+                 server)"
+            ),
         ),
         ("99999999", "Server: not running (stale PID)".to_string()),
         ("abc", "Server: not running (invalid PID file)".to_string()),
@@ -487,7 +507,7 @@ fn start_refuses_while_the_pid_file_names_a_live_process() {
     let data_dir = std::path::PathBuf::from(&config.server.data_dir);
     fs::create_dir_all(&data_dir).unwrap();
     let pid_path = data_dir.join("sentinel.pid");
-    let server = Bystander::fake_server(&dir);
+    let server = Bystander::fake_server();
     let own = server.pid();
     fs::write(&pid_path, &own).unwrap();
 
@@ -530,7 +550,8 @@ fn start_replaces_a_pid_file_naming_another_program() {
 }
 
 /// `stop` signals only a Sentinel server. A PID that now belongs to another
-/// program (after a reboot, say) is left alone and the stale file removed.
+/// program (after a reboot, say) is left alone. So is the PID file: from the
+/// command line alone, another program and a renamed server look the same.
 #[cfg(unix)]
 #[test]
 fn stop_leaves_another_program_with_the_pid_alone() {
@@ -548,12 +569,99 @@ fn stop_leaves_another_program_with_the_pid_alone() {
         .args(["--config", config_path.to_str().unwrap(), "stop"])
         .assert()
         .success()
-        .stdout(format!(
-            "Sentinel was not running (stale PID file; PID {pid} is now \"sleep\", left alone).\n"
-        ));
+        .stdout(left_alone(&pid, "\"sleep\"", &pid_path));
     std::thread::sleep(std::time::Duration::from_millis(200));
     assert!(bystander.alive(), "stop signalled another program");
-    assert!(!pid_path.exists());
+    assert!(pid_path.exists());
+}
+
+/// `stop` with the PID file naming `pid`, run with a fake `kill` that reports
+/// every process alive and logs its calls, so nothing real is signalled.
+/// Returns stop's output, the `kill` calls and whether the file is left.
+#[cfg(unix)]
+fn stop_with_pid(pid: &str) -> (String, String, bool, std::path::PathBuf) {
+    let dir = TempDir::new().unwrap();
+    let (path, kill_log) = path_with_fake_kill_exiting(&dir, "exit 0");
+    let config_path = write_config(&dir);
+    let config = load_config(&config_path).unwrap();
+    let data_dir = std::path::PathBuf::from(&config.server.data_dir);
+    fs::create_dir_all(&data_dir).unwrap();
+    let pid_path = data_dir.join("sentinel.pid");
+    fs::write(&pid_path, pid).unwrap();
+    let output = bin()
+        .env("PATH", path)
+        .args(["--config", config_path.to_str().unwrap(), "stop"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    (
+        String::from_utf8(output.stdout).unwrap(),
+        fs::read_to_string(&kill_log).unwrap_or_default(),
+        pid_path.exists(),
+        pid_path,
+    )
+}
+
+/// A shell whose script mentions `sentinel start` is not the server: only
+/// argv[0], or the script after a Python interpreter, names the program.
+/// `ps` output split on spaces used to pass it.
+#[cfg(unix)]
+#[test]
+fn stop_leaves_a_shell_mentioning_sentinel_start_alone() {
+    for (arg0, script) in [
+        ("sh", "while :; do sleep 1; done; : sentinel start"),
+        ("python3", LOOP),
+    ] {
+        // As python3, the shell sees `-c LOOP sentinel start`: Python's
+        // `python3 -c '...' sentinel start`.
+        let other = Bystander::posing_as(arg0, &["-c", script, "sentinel", "start"]);
+        let pid = other.pid();
+        let (stdout, kills, kept, pid_path) = stop_with_pid(&pid);
+        assert_eq!(stdout, left_alone(&pid, &format!("\"{arg0}\""), &pid_path));
+        assert_eq!(kills, format!("-0 {pid}\n"), "stop signalled {arg0}");
+        assert!(kept);
+    }
+}
+
+/// A server whose binary is not named `sentinel` cannot be told from another
+/// program, so `stop` neither signals it nor deletes its PID file.
+#[cfg(unix)]
+#[test]
+fn stop_keeps_the_pid_file_of_a_renamed_server() {
+    let renamed = Bystander::posing_as(
+        "/opt/bin/sentinel-server",
+        &["-c", LOOP, "--config", "x.yaml", "start"],
+    );
+    let pid = renamed.pid();
+    let (stdout, kills, kept, pid_path) = stop_with_pid(&pid);
+    assert_eq!(stdout, left_alone(&pid, "\"sentinel-server\"", &pid_path));
+    assert_eq!(kills, format!("-0 {pid}\n"));
+    assert!(kept, "stop deleted the PID file of a live server");
+}
+
+/// The Python CLI's server runs as `python3 .../bin/sentinel start`, and its
+/// paths may hold spaces (`Application Support`). On macOS the arguments are
+/// read whole, not from `ps` output split on spaces.
+#[cfg(unix)]
+#[test]
+fn stop_signals_a_python_server_whose_paths_hold_spaces() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let bin_dir = dir.path().join("my venv").join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let script = bin_dir.join("sentinel");
+    fs::write(&script, format!("{LOOP}\n")).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let python = bin_dir.join("python3");
+    let server = Bystander::posing_as(
+        python.to_str().unwrap(),
+        &[script.to_str().unwrap(), "--config", "a b.yaml", "start"],
+    );
+    let pid = server.pid();
+    let (stdout, kills, kept, _) = stop_with_pid(&pid);
+    assert_eq!(stdout, format!("Sentinel stopped (PID {pid}).\n"));
+    assert_eq!(kills, format!("-0 {pid}\n-TERM {pid}\n"));
+    assert!(!kept);
 }
 
 /// A process run as `sentinel ... start` is taken for the server and gets
@@ -568,7 +676,7 @@ fn stop_signals_a_process_run_as_sentinel_start() {
     let config = load_config(&config_path).unwrap();
     let data_dir = std::path::PathBuf::from(&config.server.data_dir);
     fs::create_dir_all(&data_dir).unwrap();
-    let server = Bystander::fake_server(&dir);
+    let server = Bystander::fake_server();
     let pid = server.pid();
     fs::write(data_dir.join("sentinel.pid"), &pid).unwrap();
 

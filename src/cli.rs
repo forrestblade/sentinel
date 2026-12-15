@@ -232,27 +232,34 @@ fn stop(config_path: PathBuf) -> Result<(), String> {
     let text = String::from_utf8_lossy(&fs::read(&pid_path).map_err(|error| error.to_string())?)
         .trim()
         .to_string();
-    let pid = parse_pid(&text);
-    let check = pid.map(server_check);
-    let result = match check {
-        Some(ServerCheck::Sentinel) => pid.map(terminate_process),
-        _ => None,
-    };
-    if pid_path.exists() {
+    let Some(pid) = parse_pid(&text) else {
         fs::remove_file(&pid_path).map_err(|error| error.to_string())?;
-    }
-    let (Some(pid), Some(check)) = (pid, check) else {
         return Err(format!(
             "Invalid PID in PID file: \"{text}\" (removed the file)"
         ));
     };
-    match (check, result) {
-        (ServerCheck::Sentinel, Some(Ok(()))) => println!("Sentinel stopped (PID {pid})."),
-        (ServerCheck::Other(program), _) => println!(
-            "Sentinel was not running (stale PID file; PID {pid} is now {}, left alone).",
-            describe(&program)
-        ),
-        _ => println!("Sentinel was not running (stale PID file)."),
+    let stopped = match server_check(pid) {
+        // It may be a server whose binary has another name: touch nothing.
+        ServerCheck::Other(program) => {
+            println!(
+                "Sentinel may still be running: PID {pid} is {}, which does not look like a \
+                 Sentinel server. Left it and the PID file alone; delete {} if no Sentinel \
+                 server is running.",
+                describe(&program),
+                pid_path.display()
+            );
+            return Ok(());
+        }
+        ServerCheck::Sentinel => terminate_process(pid).is_ok(),
+        ServerCheck::Gone => false,
+    };
+    if pid_path.exists() {
+        fs::remove_file(&pid_path).map_err(|error| error.to_string())?;
+    }
+    if stopped {
+        println!("Sentinel stopped (PID {pid}).");
+    } else {
+        println!("Sentinel was not running (stale PID file).");
     }
     Ok(())
 }
@@ -280,7 +287,8 @@ enum ServerCheck {
     /// No process we may signal has the PID.
     Gone,
     Sentinel,
-    /// Another program, by name, or None when its command line is unreadable.
+    /// A program that does not look like Sentinel, by name, or None when its
+    /// command line is unreadable. It may still be a renamed server.
     Other(Option<String>),
 }
 
@@ -306,17 +314,30 @@ fn describe(program: &Option<String>) -> String {
     }
 }
 
-/// The command line of a process: /proc on Linux, `ps` elsewhere (split on
-/// spaces there, which only the program name and `start` need to survive).
+/// The command line of a process, argument by argument: /proc on Linux,
+/// sysctl KERN_PROCARGS2 on macOS. Elsewhere `ps` output split on spaces:
+/// an argument holding a space comes out in pieces, which can only make
+/// `is_server_command` miss a server (then stop touches nothing), not take
+/// another program for one.
 fn process_args(pid: i32) -> Option<Vec<String>> {
     if let Ok(bytes) = fs::read(format!("/proc/{pid}/cmdline")) {
+        let bytes = bytes.strip_suffix(&[0]).unwrap_or(&bytes);
         let args: Vec<String> = bytes
             .split(|byte| *byte == 0)
-            .filter(|arg| !arg.is_empty())
             .map(|arg| String::from_utf8_lossy(arg).into_owned())
             .collect();
-        return (!args.is_empty()).then_some(args);
+        return (!bytes.is_empty()).then_some(args);
     }
+    args_without_proc(pid)
+}
+
+#[cfg(target_os = "macos")]
+fn args_without_proc(pid: i32) -> Option<Vec<String>> {
+    macos::process_args(pid)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn args_without_proc(pid: i32) -> Option<Vec<String>> {
     let output = std::process::Command::new("ps")
         .args(["-o", "args=", "-p", &pid.to_string()])
         .stderr(std::process::Stdio::null())
@@ -331,14 +352,109 @@ fn program_name(arg: &str) -> &str {
     arg.rsplit(['/', '\\']).next().unwrap_or(arg)
 }
 
-/// `sentinel ... start` (Rust, or Python's console script run by its
-/// interpreter) or `python -m sentinel.cli ... start` (Python's --daemon).
+/// `sentinel ... start` (Rust), `python .../sentinel ... start` (Python's
+/// console script, run by its interpreter) or `python -m sentinel.cli ...
+/// start` (Python's --daemon). Only argv[0], or argv[1] after a Python
+/// interpreter, names the program: `sh -c '... sentinel start'` is not it.
 fn is_server_command(args: &[String]) -> bool {
-    args.iter()
-        .position(|arg| {
-            matches!(program_name(arg), "sentinel" | "sentinel.exe") || arg == "sentinel.cli"
-        })
-        .is_some_and(|at| args[at + 1..].iter().any(|arg| arg == "start"))
+    let is_sentinel = |arg: &String| matches!(program_name(arg), "sentinel" | "sentinel.exe");
+    let rest = match args {
+        [program, rest @ ..] if is_sentinel(program) => rest,
+        [python, script, rest @ ..] if is_python(python) && is_sentinel(script) => rest,
+        [python, flag, module, rest @ ..]
+            if is_python(python) && flag == "-m" && module == "sentinel.cli" =>
+        {
+            rest
+        }
+        _ => return false,
+    };
+    rest.iter().any(|arg| arg == "start")
+}
+
+/// `python`, `python3`, `python3.13`, `Python` (macOS framework builds),
+/// with or without a path or `.exe`.
+fn is_python(arg: &str) -> bool {
+    let name = program_name(arg).to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    name.strip_prefix("python")
+        .is_some_and(|version| version.chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
+/// The arguments of a process from sysctl KERN_PROCARGS2: macOS's `ps`
+/// prints them joined with spaces, so they cannot be told apart there.
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::ffi::{c_int, c_uint, c_void};
+
+    const CTL_KERN: c_int = 1;
+    const KERN_ARGMAX: c_int = 8;
+    const KERN_PROCARGS2: c_int = 49;
+
+    unsafe extern "C" {
+        fn sysctl(
+            name: *const c_int,
+            namelen: c_uint,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *const c_void,
+            newlen: usize,
+        ) -> c_int;
+    }
+
+    pub(super) fn process_args(pid: i32) -> Option<Vec<String>> {
+        let mut argmax: c_int = 0;
+        let mut size = std::mem::size_of::<c_int>();
+        let mib = [CTL_KERN, KERN_ARGMAX];
+        // SAFETY: the buffer is a c_int and `size` holds its length.
+        let status = unsafe {
+            sysctl(
+                mib.as_ptr(),
+                2,
+                (&raw mut argmax).cast(),
+                &mut size,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if status != 0 {
+            return None;
+        }
+        let mut buffer = vec![0u8; usize::try_from(argmax).ok()?];
+        let mut size = buffer.len();
+        let mib = [CTL_KERN, KERN_PROCARGS2, pid];
+        // SAFETY: the buffer is `size` bytes long; the kernel writes at most that.
+        let status = unsafe {
+            sysctl(
+                mib.as_ptr(),
+                3,
+                buffer.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if status != 0 {
+            return None;
+        }
+        super::parse_procargs2(buffer.get(..size)?)
+    }
+}
+
+/// KERN_PROCARGS2's layout: argc as a native int, the executable's path,
+/// NUL padding, then argc NUL-terminated arguments (the environment after).
+#[cfg(any(target_os = "macos", test))]
+fn parse_procargs2(bytes: &[u8]) -> Option<Vec<String>> {
+    let argc = i32::from_ne_bytes(bytes.get(..4)?.try_into().ok()?);
+    let argc = usize::try_from(argc).ok().filter(|argc| *argc > 0)?;
+    let rest = &bytes[4..];
+    let rest = &rest[rest.iter().position(|byte| *byte == 0)?..];
+    let rest = &rest[rest.iter().position(|byte| *byte != 0)?..];
+    let args: Vec<String> = rest
+        .split(|byte| *byte == 0)
+        .take(argc)
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect();
+    (args.len() == argc).then_some(args)
 }
 
 /// Whether a process with this PID exists, as the Python CLI checks it.
@@ -402,7 +518,7 @@ fn status(config_path: PathBuf) -> Result<(), String> {
                 config.server.host, config.server.port
             ),
             Some((pid, ServerCheck::Other(program))) => println!(
-                "Server: not running (stale PID; PID {pid} is now {})",
+                "Server: unknown (PID {pid} is {}, which does not look like a Sentinel server)",
                 describe(&program)
             ),
             Some((_, ServerCheck::Gone)) => println!("Server: not running (stale PID)"),
@@ -666,4 +782,88 @@ fn default_config_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".config")
         .join("sentinel")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(line: &[&str]) -> Vec<String> {
+        line.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    #[test]
+    fn server_commands() {
+        for line in [
+            &["sentinel", "start"][..],
+            &["/usr/local/bin/sentinel", "--config", "a b.yaml", "start"],
+            &[
+                "/v/bin/python3",
+                "/v/bin/sentinel",
+                "--config",
+                "a",
+                "start",
+            ],
+            &["python", "-m", "sentinel.cli", "--config", "a", "start"],
+            &[
+                "/Library/Frameworks/Python.framework/Python",
+                "/v/sentinel",
+                "start",
+            ],
+            &["C:\\x\\sentinel.exe", "start"],
+            &["python3.13.exe", "C:\\v\\sentinel", "start"],
+        ] {
+            assert!(is_server_command(&args(line)), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn other_commands() {
+        for line in [
+            &[][..],
+            &["sleep", "60"],
+            &["sentinel", "stop"],
+            &["start", "sentinel"],
+            &["redis-sentinel", "start"],
+            &["vim", "sentinel.yaml", "start"],
+            &["bash", "-c", "sleep 1; sentinel start"],
+            &["sh", "-c", "x", "sentinel", "start"],
+            &["sh", "/v/bin/sentinel", "start"],
+            &["python3", "-c", "x", "sentinel", "start"],
+            &["python3", "-c", "x", "-m", "sentinel.cli", "start"],
+            &["python3", "x.py", "-m", "sentinel.cli", "start"],
+            &["pythonista", "/v/sentinel", "start"],
+            &["uv", "run", "sentinel", "start"],
+        ] {
+            assert!(!is_server_command(&args(line)), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn procargs2_gives_the_arguments_whole() {
+        let mut bytes = 3i32.to_ne_bytes().to_vec();
+        bytes.extend_from_slice(b"/bin/sh\0\0\0\0sh\0-c\0a b; c\0HOME=/x\0");
+        assert_eq!(parse_procargs2(&bytes), Some(args(&["sh", "-c", "a b; c"])));
+        assert_eq!(parse_procargs2(&bytes[..2]), None);
+        assert_eq!(parse_procargs2(&bytes[..14]), None);
+    }
+
+    /// The arguments of a live process come back whole, spaces and all;
+    /// macOS's `ps` joins them with spaces.
+    #[cfg(unix)]
+    #[test]
+    fn process_args_keeps_spaces_inside_arguments() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 30; : a b", "x", "c d"])
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let read = process_args(i32::try_from(child.id()).unwrap());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(
+            read,
+            Some(args(&["/bin/sh", "-c", "sleep 30; : a b", "x", "c d"]))
+        );
+    }
 }
