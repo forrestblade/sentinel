@@ -96,7 +96,7 @@ sentinel verify                    # verify data_dir/receipts.jsonl
 sentinel audit [-n 20] [--tool NAME] [--state NAME] [--event NAME]
 ```
 
-`stop` signals the PID in `sentinel.pid` only when that process was started as `sentinel ... start` (or `python -m sentinel.cli ... start`); after a reboot the PID may belong to another program, which `stop` leaves alone, removing the stale file. On Windows it still signals whatever has the PID.
+`stop` signals the PID in `sentinel.pid` only when that process's command line starts with a program named `sentinel` (or a Python interpreter running the `sentinel` script or `-m sentinel.cli`) and has `start` after it. After a reboot the PID may belong to another program; since a server binary under another name looks the same, `stop` then signals nothing, keeps the PID file and says so, and `start` replaces the file. On Windows it still signals whatever has the PID.
 
 `status`, `verify` and `audit` look only at `receipts.jsonl`, not at the per-session chains the pi extension writes ([receipts](docs/receipts.md#verifying)).
 
