@@ -42,14 +42,29 @@ def _is_process_running(pid: int) -> bool:
 DAEMON_START_TIMEOUT = 15.0
 
 
+def _local_host(host: str) -> str:
+    """The address to reach a server bound to host from this machine."""
+    return "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+
+
+def _port_in_use(host: str, port: int) -> bool:
+    """True if something already accepts connections on host:port."""
+    import socket
+
+    try:
+        with socket.create_connection((_local_host(host), port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
 def _wait_for_daemon(proc: subprocess.Popen, host: str, port: int, timeout: float) -> bool:
     """Wait until the background server answers /health. False if it exits first
     (port taken, bad keys) or does not answer within timeout seconds."""
     import time
     import urllib.request
 
-    if host in ("0.0.0.0", "::", ""):
-        host = "127.0.0.1"
+    host = _local_host(host)
     url = f"http://{'[' + host + ']' if ':' in host else host}:{port}/health"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     deadline = time.monotonic() + timeout
@@ -244,6 +259,10 @@ def start(ctx: click.Context, host: str | None, port: int | None, daemon: bool) 
     if daemon:
         h = host or config.server.host
         p = port or config.server.port
+        # Whatever answers there, /health included, would pass for our server.
+        if _port_in_use(h, p):
+            raise _UserError(f"Port {p} on {_local_host(h)} is already in use; "
+                             "stop the server there or pick another with --port.")
         proc = subprocess.Popen(
             [sys.executable, "-m", "sentinel.cli", "--config", str(config_path), "start",
              "--host", h, "--port", str(p)],

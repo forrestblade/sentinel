@@ -220,15 +220,43 @@ def test_daemon_start_returns_once_the_server_answers(tmp_path):
     assert not (data / "sentinel.pid").exists()
 
 
-def test_daemon_start_reports_a_server_that_exits(tmp_path):
-    import socket
+def test_daemon_start_refuses_a_port_where_a_server_answers(tmp_path):
+    """Another server answering /health on the port is not ours; before, the
+    CLI said "started" because its own server had not died on bind yet."""
+    import http.server
+    import threading
 
+    class Health(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"status": "ok"}')
+
+        def log_message(self, *args):
+            pass
+
+    other = http.server.HTTPServer(("127.0.0.1", 0), Health)
+    port = other.server_address[1]
+    thread = threading.Thread(target=other.serve_forever, daemon=True)
+    thread.start()
+    try:
+        config, data = _initialised_on(tmp_path, port)
+        result = _run("--config", str(config), "start", "--daemon")
+    finally:
+        other.shutdown()
+        other.server_close()
+    _assert_message(result, f"Port {port} on 127.0.0.1 is already in use")
+    assert "Sentinel started" not in result.output
+    assert not (data / "sentinel.pid").exists()
+
+
+def test_daemon_start_reports_a_server_that_exits(tmp_path):
     port = _free_port()
     config, data = _initialised_on(tmp_path, port)
-    with socket.socket() as taken:
-        taken.bind(("127.0.0.1", port))
-        taken.listen()
-        result = _run("--config", str(config), "start", "--daemon")
+    # A taken port is refused before the start (test above); a bad key is
+    # found only by the server.
+    (data / "keys" / "sentinel.key").write_text("junk\n")
+    result = _run("--config", str(config), "start", "--daemon")
     _assert_message(result, "Sentinel exited during start (exit code 1)")
     assert "without --daemon" in result.output
     assert not (data / "sentinel.pid").exists()
