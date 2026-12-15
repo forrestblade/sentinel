@@ -68,7 +68,9 @@ def test_bad_key_file_is_a_message_and_exit_1(tmp_path, command, which, damage):
     _assert_message(_run("--config", str(config), command), f"Failed to read {kind} key: ")
 
 
-BAD_PIDS = ["abc", "0", "-5", "", "1.5"]
+# 2147483648 and up do not fit a pid_t; os.kill raised OverflowError.
+BAD_PIDS = ["abc", "0", "-5", "", "1.5", "2147483648", "4294967295", "99999999999",
+            "9" * 5000]
 
 
 @pytest.fixture
@@ -110,6 +112,49 @@ def test_start_replaces_a_bad_pid_file(tmp_path, no_signals, monkeypatch, pid):
     assert result.exit_code == 0, result.output
     assert len(started) == 1
     assert no_signals == []
+    assert not (data / "sentinel.pid").exists()
+
+
+@pytest.fixture
+def not_permitted(monkeypatch):
+    """os.kill as for another user's process, such as PID 1: PermissionError.
+    Patched, so the test never signals PID 1 even when run as root."""
+    calls = []
+
+    def kill(pid, sig):
+        calls.append((pid, sig))
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr("sentinel.cli.os.kill", kill)
+    return calls
+
+
+def test_stop_reports_a_pid_it_may_not_signal_as_stale(tmp_path, not_permitted):
+    config, data = _initialised(tmp_path)
+    (data / "sentinel.pid").write_text("1\n")
+    result = _run("--config", str(config), "stop")
+    assert result.exit_code == 0, result.output
+    assert "Sentinel was not running (stale PID file)." in result.output
+    assert not (data / "sentinel.pid").exists()
+
+
+def test_status_reports_a_pid_it_may_not_signal_as_stale(tmp_path, not_permitted):
+    config, data = _initialised(tmp_path)
+    (data / "sentinel.pid").write_text("1\n")
+    result = _run("--config", str(config), "status")
+    assert result.exit_code == 0, result.output
+    assert "Server: not running (stale PID)" in result.output
+
+
+def test_start_replaces_a_pid_file_naming_another_users_process(tmp_path, not_permitted,
+                                                                 monkeypatch):
+    config, data = _initialised(tmp_path)
+    (data / "sentinel.pid").write_text("1\n")
+    started = []
+    monkeypatch.setattr("sentinel.server.run_server", lambda *args: started.append(args))
+    result = _run("--config", str(config), "start")
+    assert result.exit_code == 0, result.output
+    assert len(started) == 1
     assert not (data / "sentinel.pid").exists()
 
 

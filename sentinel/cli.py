@@ -33,6 +33,10 @@ def _is_process_running(pid: int) -> bool:
         return True
     except ProcessLookupError:
         return False
+    except PermissionError:
+        # Another user's process (PID 1, say) is not our server; Rust's
+        # `kill -0` fails the same way.
+        return False
 
 
 DAEMON_START_TIMEOUT = 15.0
@@ -68,12 +72,16 @@ class _UserError(Exception):
     """A problem with the user's files, printed as one line with exit code 1."""
 
 
-def _read_pid(pid_path: Path) -> int | None:
-    """The PID in the PID file, or None if it is not a positive integer.
+PID_MAX = 2**31 - 1  # the largest pid_t
 
-    PID 0 or a negative PID would signal a whole process group."""
+
+def _read_pid(pid_path: Path) -> int | None:
+    """The PID in the PID file, or None unless it is a positive pid_t.
+
+    PID 0 or a negative PID would signal a whole process group; os.kill
+    raises OverflowError above PID_MAX."""
     text = pid_path.read_text(errors="replace").strip()
-    if text.isascii() and text.isdigit() and int(text) > 0:
+    if text.isascii() and text.isdigit() and len(text) <= 10 and 0 < int(text) <= PID_MAX:
         return int(text)
     return None
 
@@ -285,7 +293,7 @@ def stop(ctx: click.Context) -> None:
     try:
         _terminate_process(pid)
         click.echo(f"Sentinel stopped (PID {pid}).")
-    except (ProcessLookupError, subprocess.CalledProcessError):
+    except (ProcessLookupError, PermissionError, subprocess.CalledProcessError):
         click.echo("Sentinel was not running (stale PID file).")
     finally:
         if pid_path.exists():
