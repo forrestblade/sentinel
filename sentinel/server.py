@@ -289,9 +289,14 @@ def write_pid(data_dir: Path) -> None:
 
 
 def remove_pid(data_dir: Path) -> None:
+    """Remove the PID file if it still holds this process's PID; another
+    start may have written its own since."""
     pid_path = data_dir / "sentinel.pid"
-    if pid_path.exists():
-        pid_path.unlink()
+    try:
+        if pid_path.read_text().strip() == str(os.getpid()):
+            pid_path.unlink()
+    except FileNotFoundError:
+        pass
 
 
 def run_server(config_path: Path, host: str | None = None, port: int | None = None) -> None:

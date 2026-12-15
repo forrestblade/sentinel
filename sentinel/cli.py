@@ -362,9 +362,16 @@ def start(ctx: click.Context, host: str | None, port: int | None, daemon: bool) 
 
     if pid_path.exists():
         pid = _read_pid(pid_path)
-        if pid is not None and _server_check(pid) == SENTINEL:
+        check = _server_check(pid) if pid is not None else GONE
+        if check == SENTINEL:
             click.echo(f"Sentinel already running (PID {pid})", err=True)
             sys.exit(1)
+        if check != GONE:
+            # It may be a server whose binary has another name: touch nothing.
+            raise _UserError(f"Sentinel may already be running: PID {pid} is {check}, which does "
+                             "not look like a Sentinel server. Left it and the PID file alone; "
+                             f"delete {pid_path} if no Sentinel server is running, then start "
+                             "again.")
         pid_path.unlink()
 
     if daemon:

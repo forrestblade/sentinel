@@ -308,15 +308,49 @@ def test_status_names_another_program_with_the_pid(tmp_path, bystander):
 
 
 @posix_only
-def test_start_replaces_a_pid_file_naming_another_program(tmp_path, bystander, monkeypatch):
+def test_start_refuses_a_pid_file_naming_another_program(tmp_path, bystander, monkeypatch):
+    """Another program and a renamed server look the same, so start leaves
+    the PID file alone, as stop does; it used to write its own PID over it."""
     config, data = _initialised(tmp_path)
-    (data / "sentinel.pid").write_text(f"{bystander.pid}\n")
+    pid_path = data / "sentinel.pid"
+    pid_path.write_text(f"{bystander.pid}\n")
     started = []
     monkeypatch.setattr("sentinel.server.run_server", lambda *args: started.append(args))
     result = _run("--config", str(config), "start")
-    assert result.exit_code == 0, result.output
-    assert len(started) == 1
+    _assert_message(result, f'Sentinel may already be running: PID {bystander.pid} is "sleep", '
+                    "which does not look like a Sentinel server. Left it and the PID file "
+                    f"alone; delete {pid_path} if no Sentinel server is running, then start "
+                    "again.\n")
+    assert started == []
     assert bystander.poll() is None
+    assert pid_path.read_text() == f"{bystander.pid}\n"
+
+
+def test_server_removes_only_its_own_pid_file(tmp_path, monkeypatch):
+    """A server on its way out (here a failed bind) removes the PID file only
+    while it still holds its own PID: another start may have written it."""
+    from sentinel import server
+
+    config, data = _initialised(tmp_path)
+    pid_path = data / "sentinel.pid"
+
+    def overwritten_then_bind_fails(*args, **kwargs):
+        assert pid_path.read_text() == str(os.getpid())
+        pid_path.write_text("12345")
+        raise OSError(48, "Address already in use")
+
+    monkeypatch.setattr(server.web, "run_app", overwritten_then_bind_fails)
+    with pytest.raises(OSError):
+        server.run_server(config)
+    assert pid_path.read_text() == "12345"
+
+    def bind_fails(*args, **kwargs):
+        raise OSError(48, "Address already in use")
+
+    monkeypatch.setattr(server.web, "run_app", bind_fails)
+    with pytest.raises(OSError):
+        server.run_server(config)
+    assert not pid_path.exists()
 
 
 @posix_only
