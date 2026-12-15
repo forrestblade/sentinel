@@ -40,16 +40,20 @@ def _is_process_running(pid: int) -> bool:
 
 
 def _process_args(pid: int) -> list[str] | None:
-    """The command line of a process: /proc on Linux, `ps` elsewhere (split
-    on spaces there, which only the program name and `start` need to
-    survive). None when it cannot be read."""
+    """The command line of a process, argument by argument: /proc on Linux,
+    sysctl KERN_PROCARGS2 on macOS. Elsewhere `ps` output split on spaces:
+    an argument holding a space comes out in pieces, which can only make
+    _is_server_command miss a server (then stop touches nothing), not take
+    another program for one. None when it cannot be read."""
     try:
         raw = Path(f"/proc/{pid}/cmdline").read_bytes()
     except OSError:
         pass
     else:
-        args = [a.decode(errors="replace") for a in raw.split(b"\0") if a]
-        return args or None
+        raw = raw.removesuffix(b"\0")
+        return [a.decode(errors="replace") for a in raw.split(b"\0")] if raw else None
+    if sys.platform == "darwin":
+        return _macos_process_args(pid)
     try:
         out = subprocess.run(["ps", "-o", "args=", "-p", str(pid)], capture_output=True,
                              text=True, errors="replace", check=False)
@@ -59,17 +63,70 @@ def _process_args(pid: int) -> list[str] | None:
     return args if out.returncode == 0 and args else None
 
 
+def _macos_process_args(pid: int) -> list[str] | None:
+    """The arguments of a process from sysctl KERN_PROCARGS2: macOS's `ps`
+    prints them joined with spaces, so they cannot be told apart there."""
+    import ctypes
+
+    libc = ctypes.CDLL(None)
+    libc.sysctl.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+                            ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+    argmax = ctypes.c_int(0)
+    size = ctypes.c_size_t(ctypes.sizeof(argmax))
+    mib = (ctypes.c_int * 2)(1, 8)  # CTL_KERN, KERN_ARGMAX
+    if libc.sysctl(mib, 2, ctypes.byref(argmax), ctypes.byref(size), None, 0) != 0:
+        return None
+    buffer = ctypes.create_string_buffer(argmax.value)
+    size = ctypes.c_size_t(argmax.value)
+    mib3 = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
+    if libc.sysctl(mib3, 3, buffer, ctypes.byref(size), None, 0) != 0:
+        return None
+    return _parse_procargs2(buffer.raw[:size.value])
+
+
+def _parse_procargs2(raw: bytes) -> list[str] | None:
+    """KERN_PROCARGS2's layout: argc as a native int, the executable's path,
+    NUL padding, then argc NUL-terminated arguments (the environment after)."""
+    if len(raw) < 4:
+        return None
+    argc = int.from_bytes(raw[:4], sys.byteorder, signed=True)
+    rest = raw[4:]
+    end = rest.find(b"\0")
+    if argc <= 0 or end < 0:
+        return None
+    rest = rest[end:].lstrip(b"\0")
+    args = [a.decode(errors="replace") for a in rest.split(b"\0")[:argc]]
+    return args if rest and len(args) == argc else None
+
+
 def _program_name(arg: str) -> str:
     return arg.replace("\\", "/").rsplit("/", 1)[-1]
 
 
+def _is_python(arg: str) -> bool:
+    """`python`, `python3`, `python3.13`, `Python` (macOS framework builds),
+    with or without a path or `.exe`."""
+    name = _program_name(arg).lower().removesuffix(".exe")
+    return name.startswith("python") and all(c.isdigit() or c == "." for c in name[6:])
+
+
 def _is_server_command(args: list[str]) -> bool:
-    """`sentinel ... start` (Rust, or this CLI's console script run by its
-    interpreter) or `python -m sentinel.cli ... start` (--daemon)."""
-    for at, arg in enumerate(args):
-        if _program_name(arg) in ("sentinel", "sentinel.exe") or arg == "sentinel.cli":
-            return "start" in args[at + 1:]
-    return False
+    """`sentinel ... start` (Rust), `python .../sentinel ... start` (this
+    CLI's console script, run by its interpreter) or `python -m sentinel.cli
+    ... start` (--daemon). Only argv[0], or argv[1] after a Python
+    interpreter, names the program: `sh -c '... sentinel start'` is not it."""
+    def is_sentinel(arg: str) -> bool:
+        return _program_name(arg) in ("sentinel", "sentinel.exe")
+
+    if args and is_sentinel(args[0]):
+        rest = args[1:]
+    elif len(args) >= 2 and _is_python(args[0]) and is_sentinel(args[1]):
+        rest = args[2:]
+    elif len(args) >= 3 and _is_python(args[0]) and args[1:3] == ["-m", "sentinel.cli"]:
+        rest = args[3:]
+    else:
+        return False
+    return "start" in rest
 
 
 GONE = "gone"
@@ -78,8 +135,9 @@ SENTINEL = "sentinel"
 
 def _server_check(pid: int) -> str:
     """What holds a PID from the PID file: GONE, SENTINEL, or a description
-    of another program. After a reboot the PID can belong to any program,
-    so only a process run as `sentinel ... start` counts as the server."""
+    of a program that does not look like Sentinel (it may still be a
+    renamed server). After a reboot the PID can belong to any program, so
+    only a process run as `sentinel ... start` counts as the server."""
     if not _is_process_running(pid):
         return GONE
     if os.name == "nt":
@@ -363,15 +421,18 @@ def stop(ctx: click.Context) -> None:
         pid_path.unlink()
         raise _UserError(f'Invalid PID in PID file: "{text}" (removed the file)')
     check = _server_check(pid)
+    if check not in (SENTINEL, GONE):
+        # It may be a server whose binary has another name: touch nothing.
+        click.echo(f"Sentinel may still be running: PID {pid} is {check}, which does not look "
+                   f"like a Sentinel server. Left it and the PID file alone; delete {pid_path} "
+                   "if no Sentinel server is running.")
+        return
     try:
         if check == SENTINEL:
             _terminate_process(pid)
             click.echo(f"Sentinel stopped (PID {pid}).")
-        elif check == GONE:
-            click.echo("Sentinel was not running (stale PID file).")
         else:
-            click.echo(f"Sentinel was not running (stale PID file; PID {pid} is now {check}, "
-                       "left alone).")
+            click.echo("Sentinel was not running (stale PID file).")
     except (ProcessLookupError, PermissionError, subprocess.CalledProcessError):
         click.echo("Sentinel was not running (stale PID file).")
     finally:
@@ -402,7 +463,8 @@ def status(ctx: click.Context) -> None:
         elif check == GONE:
             click.echo("Server: not running (stale PID)")
         else:
-            click.echo(f"Server: not running (stale PID; PID {pid} is now {check})")
+            click.echo(f"Server: unknown (PID {pid} is {check}, which does not look like a "
+                       "Sentinel server)")
     else:
         click.echo("Server: not running")
 

@@ -2,6 +2,7 @@
 Rust CLI, not a Python traceback."""
 
 import os
+import sys
 
 import pytest
 from click.testing import CliRunner
@@ -172,22 +173,41 @@ def bystander():
     proc.wait()
 
 
+LOOP = "while :; do sleep 1; done"
+
+
 @pytest.fixture
-def fake_server(tmp_path):
-    """A shell script named `sentinel`, run as `sentinel start`: what a
-    server's command line looks like, without serving anything."""
+def posing_as():
+    """Start `/bin/sh` with the given argv, so the process's command line is
+    exactly that list. Every process is killed at the end."""
     import subprocess
     import time
 
-    script = tmp_path / "fake-server" / "sentinel"
-    script.parent.mkdir()
-    script.write_text("#!/bin/sh\nwhile :; do sleep 1; done\n")
-    script.chmod(0o755)
-    proc = subprocess.Popen([str(script), "--config", "x.yaml", "start"])
-    time.sleep(0.3)  # until the shell has started, the command line is not its own
-    yield proc
-    proc.kill()
-    proc.wait()
+    procs = []
+
+    def start(*argv):
+        proc = subprocess.Popen(list(argv), executable="/bin/sh")
+        procs.append(proc)
+        time.sleep(0.3)  # until the shell has started, the command line is not its own
+        return proc
+
+    yield start
+    for proc in procs:
+        proc.kill()
+        proc.wait()
+
+
+@pytest.fixture
+def fake_server(posing_as):
+    """A shell run as `sentinel ... start`: what a server's command line
+    looks like, without serving anything."""
+    return posing_as("sentinel", "-c", LOOP, "--config", "x.yaml", "start")
+
+
+def _left_alone(pid, program, pid_path):
+    return (f"Sentinel may still be running: PID {pid} is {program}, which does not look like a "
+            f"Sentinel server. Left it and the PID file alone; delete {pid_path} if no Sentinel "
+            "server is running.\n")
 
 
 posix_only = pytest.mark.skipif(os.name == "nt", reason="Windows keeps the old check")
@@ -202,12 +222,78 @@ def test_stop_leaves_another_program_with_the_pid_alone(tmp_path, bystander):
     (data / "sentinel.pid").write_text(f"{pid}\n")
     result = _run("--config", str(config), "stop")
     assert result.exit_code == 0, result.output
-    assert result.output == (
-        f'Sentinel was not running (stale PID file; PID {pid} is now "sleep", left alone).\n'
-    )
+    assert result.output == _left_alone(pid, '"sleep"', data / "sentinel.pid")
     time.sleep(0.2)
     assert bystander.poll() is None, "stop signalled another program"
+    # From the command line alone another program and a renamed server look
+    # the same, so the PID file stays.
+    assert (data / "sentinel.pid").exists()
+
+
+@posix_only
+@pytest.mark.parametrize("arg0, script", [("sh", LOOP + "; : sentinel start"), ("python3", LOOP)])
+def test_stop_leaves_a_shell_mentioning_sentinel_start_alone(tmp_path, posing_as, monkeypatch,
+                                                             arg0, script):
+    """Only argv[0], or the script after a Python interpreter, names the
+    program; `ps` output split on spaces used to pass these."""
+    signals = []
+    monkeypatch.setattr("sentinel.cli._terminate_process", signals.append)
+    config, data = _initialised(tmp_path)
+    proc = posing_as(arg0, "-c", script, "sentinel", "start")
+    (data / "sentinel.pid").write_text(f"{proc.pid}\n")
+    result = _run("--config", str(config), "stop")
+    assert result.exit_code == 0, result.output
+    assert result.output == _left_alone(proc.pid, f'"{arg0}"', data / "sentinel.pid")
+    assert signals == []
+    assert (data / "sentinel.pid").exists()
+
+
+@posix_only
+def test_stop_keeps_the_pid_file_of_a_renamed_server(tmp_path, posing_as, monkeypatch):
+    signals = []
+    monkeypatch.setattr("sentinel.cli._terminate_process", signals.append)
+    config, data = _initialised(tmp_path)
+    proc = posing_as("/opt/bin/sentinel-server", "-c", LOOP, "--config", "x.yaml", "start")
+    (data / "sentinel.pid").write_text(f"{proc.pid}\n")
+    result = _run("--config", str(config), "stop")
+    assert result.output == _left_alone(proc.pid, '"sentinel-server"', data / "sentinel.pid")
+    assert signals == []
+    assert (data / "sentinel.pid").exists(), "stop deleted the PID file of a live server"
+
+
+@posix_only
+def test_stop_signals_a_python_server_whose_paths_hold_spaces(tmp_path, posing_as, monkeypatch):
+    """The console script runs as `python3 .../bin/sentinel start`, and its
+    paths may hold spaces (`Application Support`)."""
+    signals = []
+    monkeypatch.setattr("sentinel.cli._terminate_process", signals.append)
+    config, data = _initialised(tmp_path)
+    bin_dir = tmp_path / "my venv" / "bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "sentinel").write_text(LOOP + "\n")
+    proc = posing_as(str(bin_dir / "python3"), str(bin_dir / "sentinel"), "--config", "a b.yaml",
+                     "start")
+    (data / "sentinel.pid").write_text(f"{proc.pid}\n")
+    result = _run("--config", str(config), "stop")
+    assert result.output == f"Sentinel stopped (PID {proc.pid}).\n"
+    assert signals == [proc.pid]
     assert not (data / "sentinel.pid").exists()
+
+
+@posix_only
+def test_process_args_keeps_spaces_inside_arguments(posing_as):
+    """macOS's `ps` joins the arguments with spaces; they are read whole."""
+    from sentinel.cli import _process_args
+    proc = posing_as("/bin/sh", "-c", "sleep 30; : a b", "x", "c d")
+    assert _process_args(proc.pid) == ["/bin/sh", "-c", "sleep 30; : a b", "x", "c d"]
+
+
+def test_procargs2_gives_the_arguments_whole():
+    from sentinel.cli import _parse_procargs2
+    raw = (3).to_bytes(4, sys.byteorder) + b"/bin/sh\0\0\0\0sh\0-c\0a b; c\0HOME=/x\0"
+    assert _parse_procargs2(raw) == ["sh", "-c", "a b; c"]
+    assert _parse_procargs2(raw[:2]) is None
+    assert _parse_procargs2(raw[:14]) is None
 
 
 @posix_only
@@ -217,7 +303,8 @@ def test_status_names_another_program_with_the_pid(tmp_path, bystander):
     (data / "sentinel.pid").write_text(f"{pid}\n")
     result = _run("--config", str(config), "status")
     assert result.exit_code == 0, result.output
-    assert f'Server: not running (stale PID; PID {pid} is now "sleep")' in result.output
+    assert (f'Server: unknown (PID {pid} is "sleep", which does not look like a Sentinel '
+            "server)") in result.output
 
 
 @posix_only
@@ -249,7 +336,10 @@ def test_a_process_run_as_sentinel_start_counts_as_the_server(tmp_path, fake_ser
 @pytest.mark.parametrize("command", [["sentinel", "start"], ["/usr/local/bin/sentinel", "start"],
                                      ["/v/bin/python3", "/v/bin/sentinel", "--config", "a", "start"],
                                      ["python", "-m", "sentinel.cli", "--config", "a", "start"],
-                                     ["C:\\x\\sentinel.exe", "start"]])
+                                     ["/Library/Frameworks/Python.framework/Python", "/v/sentinel",
+                                      "start"],
+                                     ["C:\\x\\sentinel.exe", "start"],
+                                     ["python3.13.exe", "C:\\v\\sentinel", "start"]])
 def test_server_commands(command):
     from sentinel.cli import _is_server_command
     assert _is_server_command(command)
@@ -257,7 +347,15 @@ def test_server_commands(command):
 
 @pytest.mark.parametrize("command", [[], ["sleep", "60"], ["sentinel", "stop"],
                                      ["start", "sentinel"], ["redis-sentinel", "start"],
-                                     ["vim", "sentinel.yaml", "start"]])
+                                     ["vim", "sentinel.yaml", "start"],
+                                     ["bash", "-c", "sleep 1; sentinel start"],
+                                     ["sh", "-c", "x", "sentinel", "start"],
+                                     ["sh", "/v/bin/sentinel", "start"],
+                                     ["python3", "-c", "x", "sentinel", "start"],
+                                     ["python3", "-c", "x", "-m", "sentinel.cli", "start"],
+                                     ["python3", "x.py", "-m", "sentinel.cli", "start"],
+                                     ["pythonista", "/v/sentinel", "start"],
+                                     ["uv", "run", "sentinel", "start"]])
 def test_other_commands(command):
     from sentinel.cli import _is_server_command
     assert not _is_server_command(command)
