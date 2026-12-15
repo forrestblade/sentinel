@@ -39,6 +39,59 @@ def _is_process_running(pid: int) -> bool:
         return False
 
 
+def _process_args(pid: int) -> list[str] | None:
+    """The command line of a process: /proc on Linux, `ps` elsewhere (split
+    on spaces there, which only the program name and `start` need to
+    survive). None when it cannot be read."""
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        pass
+    else:
+        args = [a.decode(errors="replace") for a in raw.split(b"\0") if a]
+        return args or None
+    try:
+        out = subprocess.run(["ps", "-o", "args=", "-p", str(pid)], capture_output=True,
+                             text=True, errors="replace", check=False)
+    except OSError:
+        return None
+    args = out.stdout.split()
+    return args if out.returncode == 0 and args else None
+
+
+def _program_name(arg: str) -> str:
+    return arg.replace("\\", "/").rsplit("/", 1)[-1]
+
+
+def _is_server_command(args: list[str]) -> bool:
+    """`sentinel ... start` (Rust, or this CLI's console script run by its
+    interpreter) or `python -m sentinel.cli ... start` (--daemon)."""
+    for at, arg in enumerate(args):
+        if _program_name(arg) in ("sentinel", "sentinel.exe") or arg == "sentinel.cli":
+            return "start" in args[at + 1:]
+    return False
+
+
+GONE = "gone"
+SENTINEL = "sentinel"
+
+
+def _server_check(pid: int) -> str:
+    """What holds a PID from the PID file: GONE, SENTINEL, or a description
+    of another program. After a reboot the PID can belong to any program,
+    so only a process run as `sentinel ... start` counts as the server."""
+    if not _is_process_running(pid):
+        return GONE
+    if os.name == "nt":
+        return SENTINEL  # no command line to check; Windows keeps the old check
+    args = _process_args(pid)
+    if args is None:
+        return "a program whose command line could not be read"
+    if _is_server_command(args):
+        return SENTINEL
+    return f'"{_program_name(args[0])}"'
+
+
 DAEMON_START_TIMEOUT = 15.0
 
 
@@ -251,7 +304,7 @@ def start(ctx: click.Context, host: str | None, port: int | None, daemon: bool) 
 
     if pid_path.exists():
         pid = _read_pid(pid_path)
-        if pid is not None and _is_process_running(pid):
+        if pid is not None and _server_check(pid) == SENTINEL:
             click.echo(f"Sentinel already running (PID {pid})", err=True)
             sys.exit(1)
         pid_path.unlink()
@@ -309,9 +362,16 @@ def stop(ctx: click.Context) -> None:
         text = pid_path.read_text(errors="replace").strip()
         pid_path.unlink()
         raise _UserError(f'Invalid PID in PID file: "{text}" (removed the file)')
+    check = _server_check(pid)
     try:
-        _terminate_process(pid)
-        click.echo(f"Sentinel stopped (PID {pid}).")
+        if check == SENTINEL:
+            _terminate_process(pid)
+            click.echo(f"Sentinel stopped (PID {pid}).")
+        elif check == GONE:
+            click.echo("Sentinel was not running (stale PID file).")
+        else:
+            click.echo(f"Sentinel was not running (stale PID file; PID {pid} is now {check}, "
+                       "left alone).")
     except (ProcessLookupError, PermissionError, subprocess.CalledProcessError):
         click.echo("Sentinel was not running (stale PID file).")
     finally:
@@ -337,10 +397,12 @@ def status(ctx: click.Context) -> None:
         pid = _read_pid(pid_path)
         if pid is None:
             click.echo("Server: not running (invalid PID file)")
-        elif _is_process_running(pid):
+        elif (check := _server_check(pid)) == SENTINEL:
             click.echo(f"Server: running (PID {pid}) on {config.server.host}:{config.server.port}")
-        else:
+        elif check == GONE:
             click.echo("Server: not running (stale PID)")
+        else:
+            click.echo(f"Server: not running (stale PID; PID {pid} is now {check})")
     else:
         click.echo("Server: not running")
 

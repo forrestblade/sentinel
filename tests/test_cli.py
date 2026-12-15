@@ -1,6 +1,8 @@
 """The Python CLI on bad input: the error on stderr and exit code 1, like the
 Rust CLI, not a Python traceback."""
 
+import os
+
 import pytest
 from click.testing import CliRunner
 
@@ -156,6 +158,109 @@ def test_start_replaces_a_pid_file_naming_another_users_process(tmp_path, not_pe
     assert result.exit_code == 0, result.output
     assert len(started) == 1
     assert not (data / "sentinel.pid").exists()
+
+
+@pytest.fixture
+def bystander():
+    """A live process that is not Sentinel, as after a reboot hands the PID
+    in a stale PID file to another program."""
+    import subprocess
+
+    proc = subprocess.Popen(["sleep", "60"])
+    yield proc
+    proc.kill()
+    proc.wait()
+
+
+@pytest.fixture
+def fake_server(tmp_path):
+    """A shell script named `sentinel`, run as `sentinel start`: what a
+    server's command line looks like, without serving anything."""
+    import subprocess
+    import time
+
+    script = tmp_path / "fake-server" / "sentinel"
+    script.parent.mkdir()
+    script.write_text("#!/bin/sh\nwhile :; do sleep 1; done\n")
+    script.chmod(0o755)
+    proc = subprocess.Popen([str(script), "--config", "x.yaml", "start"])
+    time.sleep(0.3)  # until the shell has started, the command line is not its own
+    yield proc
+    proc.kill()
+    proc.wait()
+
+
+posix_only = pytest.mark.skipif(os.name == "nt", reason="Windows keeps the old check")
+
+
+@posix_only
+def test_stop_leaves_another_program_with_the_pid_alone(tmp_path, bystander):
+    import time
+
+    config, data = _initialised(tmp_path)
+    pid = bystander.pid
+    (data / "sentinel.pid").write_text(f"{pid}\n")
+    result = _run("--config", str(config), "stop")
+    assert result.exit_code == 0, result.output
+    assert result.output == (
+        f'Sentinel was not running (stale PID file; PID {pid} is now "sleep", left alone).\n'
+    )
+    time.sleep(0.2)
+    assert bystander.poll() is None, "stop signalled another program"
+    assert not (data / "sentinel.pid").exists()
+
+
+@posix_only
+def test_status_names_another_program_with_the_pid(tmp_path, bystander):
+    config, data = _initialised(tmp_path)
+    pid = bystander.pid
+    (data / "sentinel.pid").write_text(f"{pid}\n")
+    result = _run("--config", str(config), "status")
+    assert result.exit_code == 0, result.output
+    assert f'Server: not running (stale PID; PID {pid} is now "sleep")' in result.output
+
+
+@posix_only
+def test_start_replaces_a_pid_file_naming_another_program(tmp_path, bystander, monkeypatch):
+    config, data = _initialised(tmp_path)
+    (data / "sentinel.pid").write_text(f"{bystander.pid}\n")
+    started = []
+    monkeypatch.setattr("sentinel.server.run_server", lambda *args: started.append(args))
+    result = _run("--config", str(config), "start")
+    assert result.exit_code == 0, result.output
+    assert len(started) == 1
+    assert bystander.poll() is None
+
+
+@posix_only
+def test_a_process_run_as_sentinel_start_counts_as_the_server(tmp_path, fake_server):
+    config, data = _initialised(tmp_path)
+    pid = fake_server.pid
+    (data / "sentinel.pid").write_text(f"{pid}\n")
+    status = _run("--config", str(config), "status")
+    assert f"Server: running (PID {pid})" in status.output, status.output
+    start = _run("--config", str(config), "start")
+    _assert_message(start, f"Sentinel already running (PID {pid})")
+    stop = _run("--config", str(config), "stop")
+    assert stop.output == f"Sentinel stopped (PID {pid}).\n"
+    assert fake_server.wait(timeout=10) is not None
+
+
+@pytest.mark.parametrize("command", [["sentinel", "start"], ["/usr/local/bin/sentinel", "start"],
+                                     ["/v/bin/python3", "/v/bin/sentinel", "--config", "a", "start"],
+                                     ["python", "-m", "sentinel.cli", "--config", "a", "start"],
+                                     ["C:\\x\\sentinel.exe", "start"]])
+def test_server_commands(command):
+    from sentinel.cli import _is_server_command
+    assert _is_server_command(command)
+
+
+@pytest.mark.parametrize("command", [[], ["sleep", "60"], ["sentinel", "stop"],
+                                     ["start", "sentinel"], ["redis-sentinel", "start"],
+                                     ["vim", "sentinel.yaml", "start"]])
+def test_other_commands(command):
+    from sentinel.cli import _is_server_command
+    assert not _is_server_command(command)
 
 
 @pytest.mark.parametrize("content", ["{", "[]", '{"previous": null}'])
