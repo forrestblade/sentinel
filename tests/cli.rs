@@ -523,12 +523,13 @@ fn start_refuses_while_the_pid_file_names_a_live_process() {
     assert_eq!(fs::read_to_string(&pid_path).unwrap(), own);
 }
 
-/// After a reboot the PID in a stale PID file can belong to another program;
-/// `start` takes the file for stale instead of refusing. The port is taken,
-/// so the server stops at the bind instead of serving.
+/// After a reboot the PID in a stale PID file can belong to another program,
+/// but a server whose binary has another name looks the same. `start` used
+/// to write its own PID over the file and, when the port was taken, delete it
+/// on the way out; now it refuses and leaves both alone, as `stop` does.
 #[cfg(unix)]
 #[test]
-fn start_replaces_a_pid_file_naming_another_program() {
+fn start_refuses_a_pid_file_naming_another_program() {
     let dir = TempDir::new().unwrap();
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = taken.local_addr().unwrap().port();
@@ -537,8 +538,43 @@ fn start_replaces_a_pid_file_naming_another_program() {
     let data_dir = std::path::PathBuf::from(&config.server.data_dir);
     fs::create_dir_all(&data_dir).unwrap();
     generate_keypair(&data_dir.join("keys")).unwrap();
+    let pid_path = data_dir.join("sentinel.pid");
     let mut bystander = Bystander::sleep();
-    fs::write(data_dir.join("sentinel.pid"), bystander.pid()).unwrap();
+    let pid = bystander.pid();
+    fs::write(&pid_path, &pid).unwrap();
+
+    bin()
+        .args(["--config", config_path.to_str().unwrap(), "start"])
+        .timeout(std::time::Duration::from_secs(10))
+        .assert()
+        .failure()
+        .stderr(format!(
+            "Sentinel may already be running: PID {pid} is \"sleep\", which does not look like \
+             a Sentinel server. Left it and the PID file alone; delete {} if no Sentinel server \
+             is running, then start again.\n",
+            pid_path.display()
+        ));
+    assert!(bystander.alive());
+    assert_eq!(fs::read_to_string(&pid_path).unwrap(), pid);
+}
+
+/// A stale PID file whose process is gone is replaced, and a start that
+/// fails at the bind removes the file it wrote.
+#[cfg(unix)]
+#[test]
+fn start_replaces_a_stale_pid_file_and_removes_its_own_on_failure() {
+    let dir = TempDir::new().unwrap();
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let config_path = write_config_with_port(&dir, port);
+    let config = load_config(&config_path).unwrap();
+    let data_dir = std::path::PathBuf::from(&config.server.data_dir);
+    fs::create_dir_all(&data_dir).unwrap();
+    generate_keypair(&data_dir.join("keys")).unwrap();
+    let pid_path = data_dir.join("sentinel.pid");
+    let mut gone = std::process::Command::new("true").spawn().unwrap();
+    gone.wait().unwrap();
+    fs::write(&pid_path, gone.id().to_string()).unwrap();
 
     bin()
         .args(["--config", config_path.to_str().unwrap(), "start"])
@@ -546,7 +582,7 @@ fn start_replaces_a_pid_file_naming_another_program() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("already running").not());
-    assert!(bystander.alive());
+    assert!(!pid_path.exists());
 }
 
 /// `stop` signals only a Sentinel server. A PID that now belongs to another

@@ -190,16 +190,24 @@ fn start(config_path: PathBuf, host: Option<String>, port: Option<u16>) -> Resul
     let bind_port = port.unwrap_or(config.server.port);
     let data_dir = PathBuf::from(&config.server.data_dir);
     fs::create_dir_all(&data_dir).map_err(|error| error.to_string())?;
-    if let Some(pid) = read_pid(&data_dir.join("sentinel.pid"))
-        .filter(|pid| matches!(server_check(*pid), ServerCheck::Sentinel))
-    {
-        return Err(format!("Sentinel already running (PID {pid})"));
+    let pid_path = data_dir.join("sentinel.pid");
+    if let Some(pid) = read_pid(&pid_path) {
+        match server_check(pid) {
+            ServerCheck::Sentinel => return Err(format!("Sentinel already running (PID {pid})")),
+            // It may be a server whose binary has another name: touch nothing.
+            ServerCheck::Other(program) => {
+                return Err(format!(
+                    "Sentinel may already be running: PID {pid} is {}, which does not look like \
+                     a Sentinel server. Left it and the PID file alone; delete {} if no \
+                     Sentinel server is running, then start again.",
+                    describe(&program),
+                    pid_path.display()
+                ));
+            }
+            ServerCheck::Gone => {}
+        }
     }
-    fs::write(
-        data_dir.join("sentinel.pid"),
-        std::process::id().to_string(),
-    )
-    .map_err(|error| error.to_string())?;
+    fs::write(&pid_path, std::process::id().to_string()).map_err(|error| error.to_string())?;
 
     let app = crate::server::create_app(config).map_err(|error| error.to_string())?;
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
@@ -212,8 +220,16 @@ fn start(config_path: PathBuf, host: Option<String>, port: Option<u16>) -> Resul
             .map_err(|error| error.to_string())
     });
 
-    let _ = fs::remove_file(data_dir.join("sentinel.pid"));
+    remove_own_pid_file(&pid_path);
     result
+}
+
+/// Removes the PID file if it still holds this process's PID; another start
+/// may have written its own since.
+fn remove_own_pid_file(pid_path: &std::path::Path) {
+    if read_pid(pid_path).and_then(|pid| u32::try_from(pid).ok()) == Some(std::process::id()) {
+        let _ = fs::remove_file(pid_path);
+    }
 }
 
 fn stop(config_path: PathBuf) -> Result<(), String> {
@@ -846,6 +862,27 @@ mod tests {
         assert_eq!(parse_procargs2(&bytes), Some(args(&["sh", "-c", "a b; c"])));
         assert_eq!(parse_procargs2(&bytes[..2]), None);
         assert_eq!(parse_procargs2(&bytes[..14]), None);
+    }
+
+    /// A start on its way out removes the PID file only while it still
+    /// holds its own PID: another start may have written the file since.
+    #[test]
+    fn remove_own_pid_file_keeps_another_pid() {
+        let dir = std::env::temp_dir().join(format!("sentinel-own-pid-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let pid_path = dir.join("sentinel.pid");
+        let own = std::process::id().to_string();
+
+        fs::write(&pid_path, "12345").unwrap();
+        remove_own_pid_file(&pid_path);
+        assert_eq!(fs::read_to_string(&pid_path).unwrap(), "12345");
+
+        fs::write(&pid_path, format!("{own}\n")).unwrap();
+        remove_own_pid_file(&pid_path);
+        assert!(!pid_path.exists());
+
+        remove_own_pid_file(&pid_path);
+        fs::remove_dir(&dir).unwrap();
     }
 
     /// The arguments of a live process come back whole, spaces and all;
