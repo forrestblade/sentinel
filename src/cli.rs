@@ -864,6 +864,11 @@ mod tests {
         assert_eq!(parse_procargs2(&bytes), Some(args(&["sh", "-c", "a b; c"])));
         assert_eq!(parse_procargs2(&bytes[..2]), None);
         assert_eq!(parse_procargs2(&bytes[..14]), None);
+        for argc in [0i32, -1] {
+            let mut bytes = argc.to_ne_bytes().to_vec();
+            bytes.extend_from_slice(b"/bin/sh\0\0sh\0");
+            assert_eq!(parse_procargs2(&bytes), None, "argc {argc}");
+        }
     }
 
     /// A start on its way out removes the PID file only while it still
