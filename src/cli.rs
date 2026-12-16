@@ -279,9 +279,7 @@ fn stop(config_path: PathBuf) -> Result<(), String> {
         return Ok(());
     }
 
-    let text = String::from_utf8_lossy(&fs::read(&pid_path).map_err(|error| error.to_string())?)
-        .trim()
-        .to_string();
+    let text = pid_text(&fs::read(&pid_path).map_err(|error| error.to_string())?);
     let Some(pid) = parse_pid(&text) else {
         fs::remove_file(&pid_path).map_err(|error| error.to_string())?;
         return Err(format!(
@@ -320,19 +318,25 @@ fn stop(config_path: PathBuf) -> Result<(), String> {
 
 /// The PID in the PID file, or None if it is not a positive integer.
 fn read_pid(pid_path: &std::path::Path) -> Option<i32> {
-    let text = String::from_utf8_lossy(&fs::read(pid_path).ok()?)
-        .trim()
-        .to_string();
-    parse_pid(&text)
+    parse_pid(&pid_text(&fs::read(pid_path).ok()?))
+}
+
+/// The PID file's text without the whitespace Python's `str.strip` removes:
+/// Rust's `trim` plus \x1c-\x1f, which Python counts as whitespace too.
+fn pid_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .trim_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
+        .to_string()
 }
 
 /// A PID from the PID file's text, or None unless it is a positive pid_t.
 /// `kill` treats 0 as the process group and negative numbers as groups or
 /// every process; Linux `kill` turns 4294967295 into -1, so a number that
-/// fits u32 but not i32 is refused too. Digits only, as in Python's
-/// `_read_pid`: Rust's parse alone would take "+5" for 5.
+/// fits u32 but not i32 is refused too. At most ten digits and nothing
+/// else, as in Python's `_read_pid`: Rust's parse alone would take "+5" and
+/// "00000000005" for 5.
 fn parse_pid(text: &str) -> Option<i32> {
-    if !text.bytes().all(|byte| byte.is_ascii_digit()) {
+    if text.len() > 10 || !text.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
     text.parse::<i32>().ok().filter(|pid| *pid > 0)

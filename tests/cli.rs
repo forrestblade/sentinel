@@ -882,6 +882,7 @@ fn stop_refuses_an_invalid_pid_and_removes_the_pid_file() {
         "2147483648",
         "4294967294",
         "4294967295",
+        "00000000005",
     ] {
         let dir = TempDir::new().unwrap();
         let (path, kill_log) = path_with_fake_kill(&dir);
@@ -917,6 +918,32 @@ fn stop_passes_the_largest_pid_to_kill() {
     let data_dir = std::path::PathBuf::from(&config.server.data_dir);
     fs::create_dir_all(&data_dir).unwrap();
     fs::write(data_dir.join("sentinel.pid"), "2147483647\n").unwrap();
+
+    bin()
+        .env("PATH", path)
+        .args(["--config", config_path.to_str().unwrap(), "stop"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("stale PID file"));
+    assert_eq!(fs::read_to_string(&kill_log).unwrap(), "-0 2147483647\n");
+}
+
+/// Python's `str.strip` also takes \x1c-\x1f for whitespace, so a PID
+/// between them is read, not refused, as in the Python CLI.
+#[cfg(unix)]
+#[test]
+fn stop_strips_the_whitespace_python_strips() {
+    let dir = TempDir::new().unwrap();
+    let (path, kill_log) = path_with_fake_kill(&dir);
+    let config_path = write_config(&dir);
+    let config = load_config(&config_path).unwrap();
+    let data_dir = std::path::PathBuf::from(&config.server.data_dir);
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::write(
+        data_dir.join("sentinel.pid"),
+        "\x1c\x1d 2147483647\x1e\x1f\u{a0}\n",
+    )
+    .unwrap();
 
     bin()
         .env("PATH", path)

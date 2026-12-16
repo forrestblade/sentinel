@@ -73,7 +73,7 @@ def test_bad_key_file_is_a_message_and_exit_1(tmp_path, command, which, damage):
 
 # 2147483648 and up do not fit a pid_t; os.kill raised OverflowError.
 BAD_PIDS = ["abc", "0", "-5", "", "1.5", "+5", "2147483648", "4294967295", "99999999999",
-            "9" * 5000]
+            "00000000005", "9" * 5000]
 
 
 @pytest.fixture
