@@ -585,6 +585,29 @@ def test_stop_reports_a_server_gone_before_the_sigterm_as_stale(tmp_path, monkey
     assert not (data / "sentinel.pid").exists()
 
 
+def test_stop_does_not_fail_when_the_server_removes_its_pid_file_first(tmp_path, monkeypatch):
+    """On SIGTERM the server removes its own PID file, which can happen
+    between stop's check and its own removal."""
+    from sentinel import cli as cli_module
+
+    config, data = _initialised(tmp_path)
+    pid_path = data / "sentinel.pid"
+    pid_path.write_text("4242\n")
+    real_exists = type(pid_path).exists
+
+    def server_exits(pid):
+        pid_path.unlink()  # the server's own cleanup on SIGTERM
+        # ... just after stop would have seen the file still there
+        monkeypatch.setattr(type(pid_path), "exists",
+                            lambda path: path == pid_path or real_exists(path))
+
+    monkeypatch.setattr(cli_module, "_server_check", lambda pid: cli_module.SENTINEL)
+    monkeypatch.setattr(cli_module, "_terminate_process", server_exits)
+    result = _run("--config", str(config), "stop")
+    assert result.exit_code == 0, result.output
+    assert result.output == "Sentinel stopped (PID 4242).\n"
+
+
 def test_daemon_start_reports_a_server_that_does_not_answer(tmp_path, monkeypatch):
     """A background server still running but silent after the wait is
     reported as such (exit 0), not as one that exited. It runs in its own

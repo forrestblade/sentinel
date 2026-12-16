@@ -443,8 +443,8 @@ def stop(ctx: click.Context) -> None:
     except (ProcessLookupError, PermissionError, subprocess.CalledProcessError):
         click.echo("Sentinel was not running (stale PID file).")
     finally:
-        if pid_path.exists():
-            pid_path.unlink()
+        # The server removes its own file on SIGTERM, perhaps right now.
+        pid_path.unlink(missing_ok=True)
 
 
 @cli.command()
