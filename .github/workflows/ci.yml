@@ -52,8 +52,8 @@ jobs:
       matrix:
         os: [ubuntu-latest]
         python-version: ["3.12", "3.13"]
-        # Windows skips the tests that need /bin/sh, sleep, os.kill or
-        # waitpid (skipif os.name == "nt", each with its reason).
+        # Windows skips the tests that need /bin/sh, sleep or os.kill
+        # (skipif os.name == "nt", each with its reason).
         include:
           - os: windows-latest
             python-version: "3.13"
