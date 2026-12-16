@@ -1064,7 +1064,9 @@ fn default_config_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    use std::time::SystemTime;
+    use std::time::{Duration, UNIX_EPOCH};
 
     /// Signal 0 through kill(2): this process exists, a PID past the limit
     /// does not, PID 1 is another user's (EPERM) unless we are root, and 0

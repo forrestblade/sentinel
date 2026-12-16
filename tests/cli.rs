@@ -405,7 +405,6 @@ impl Server {
         )
     }
 
-    #[cfg(unix)]
     fn exited(&mut self) -> bool {
         self.0.try_wait().unwrap().is_some()
     }
