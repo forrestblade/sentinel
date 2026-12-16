@@ -1269,10 +1269,30 @@ fn stop_terminates_a_server_without_a_kill_program() {
     let dir = TempDir::new().unwrap();
     let empty_path = dir.path().join("empty-bin");
     fs::create_dir_all(&empty_path).unwrap();
+    stop_terminates_a_server_with_path(&dir, &empty_path);
+}
+
+/// And with a `kill` it cannot run (no execute bit).
+#[cfg(unix)]
+#[test]
+fn stop_terminates_a_server_when_kill_cannot_run() {
+    if is_root() {
+        eprintln!("skipped: root may run a file without its execute bit");
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::write(bin_dir.join("kill"), "#!/bin/sh\nexit 1\n").unwrap();
+    stop_terminates_a_server_with_path(&dir, &bin_dir);
+}
+
+#[cfg(unix)]
+fn stop_terminates_a_server_with_path(dir: &TempDir, empty_path: &std::path::Path) {
     let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = std_listener.local_addr().unwrap().port();
     drop(std_listener);
-    let config_path = write_config_with_port(&dir, port);
+    let config_path = write_config_with_port(dir, port);
     let config = load_config(&config_path).unwrap();
     let data_dir = std::path::PathBuf::from(&config.server.data_dir);
     fs::create_dir_all(&data_dir).unwrap();
@@ -1282,7 +1302,7 @@ fn stop_terminates_a_server_without_a_kill_program() {
     wait_until(|| pid_path.exists() && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
 
     let stop = bin()
-        .env("PATH", &empty_path)
+        .env("PATH", empty_path)
         .args(["--config", config_path.to_str().unwrap(), "stop"])
         .output()
         .unwrap();
@@ -1295,6 +1315,38 @@ fn stop_terminates_a_server_without_a_kill_program() {
     );
     assert!(exited, "server process still running after `sentinel stop`");
     assert!(!pid_path.exists());
+}
+
+/// A `kill` on PATH that cannot be run (no execute bit, a noexec mount)
+/// counts as no `kill` at all: `status` still sees the live server rather
+/// than calling it stale.
+#[cfg(unix)]
+#[test]
+fn status_sees_a_live_server_when_kill_cannot_run() {
+    if is_root() {
+        eprintln!("skipped: root may run a file without its execute bit");
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::write(bin_dir.join("kill"), "#!/bin/sh\nexit 1\n").unwrap();
+    let config_path = write_config(&dir);
+    let config = load_config(&config_path).unwrap();
+    let data_dir = std::path::PathBuf::from(&config.server.data_dir);
+    fs::create_dir_all(&data_dir).unwrap();
+    let server = Bystander::fake_server();
+    let pid = server.pid();
+    fs::write(data_dir.join("sentinel.pid"), &pid).unwrap();
+
+    bin()
+        .env("PATH", &bin_dir)
+        .args(["--config", config_path.to_str().unwrap(), "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "Server: running (PID {pid})"
+        )));
 }
 
 /// Whether the tests run as root, for whom PID 1 is not another user's.

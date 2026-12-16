@@ -720,15 +720,15 @@ fn is_process_running(pid: i32) -> bool {
         }
         Ok(output) => output.status.success(),
         #[cfg(unix)]
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            signal_without_program(&pid, 0)
-        }
+        Err(_) => signal_without_program(&pid, 0),
+        #[cfg(not(unix))]
         Err(_) => false,
     }
 }
 
-/// kill(2) itself, for a system with no `kill` program: it comes with
-/// procps, which minimal Linux images (Debian slim, for one) leave out. The
+/// kill(2) itself, for a system with no `kill` program we can run: it comes
+/// with procps, which minimal Linux images (Debian slim, for one) leave out,
+/// and one without its execute bit or on a noexec mount fails the same. The
 /// program stays first so tests can put a fake one on PATH. Signal 0 only
 /// asks whether the process exists. Like `kill -0` and Python's os.kill,
 /// it answers false for a process we may not signal (EPERM): another
@@ -762,7 +762,7 @@ fn terminate_process(pid: i32) -> Result<(), String> {
         .stderr(std::process::Stdio::null())
         .status();
     #[cfg(unix)]
-    if matches!(&status, Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
+    if status.is_err() {
         const SIGTERM: std::ffi::c_int = 15;
         return if signal_without_program(&pid, SIGTERM) {
             Ok(())
