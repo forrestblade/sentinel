@@ -450,6 +450,49 @@ fn start_serves_health_endpoint() {
     assert!(response.contains("\"status\":\"ok\""), "{response}");
 }
 
+/// A client that sends only part of a request does not keep a server that
+/// got SIGTERM alive: the graceful shutdown waits a few seconds, not until
+/// the client leaves, and the PID file is still removed.
+#[cfg(unix)]
+#[test]
+fn server_stops_soon_after_sigterm_despite_a_half_sent_request() {
+    let dir = TempDir::new().unwrap();
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = std_listener.local_addr().unwrap().port();
+    drop(std_listener);
+    let config_path = write_config_with_port(&dir, port);
+    let config = load_config(&config_path).unwrap();
+    let data_dir = std::path::PathBuf::from(&config.server.data_dir);
+    fs::create_dir_all(&data_dir).unwrap();
+    generate_keypair(&data_dir.join("keys")).unwrap();
+
+    let mut server = Server::start(&config_path);
+    let pid_path = data_dir.join("sentinel.pid");
+    assert!(wait_until(|| {
+        pid_path.exists() && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+    }));
+    let mut half = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    half.write_all(
+        b"POST /session HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\
+          Content-Length: 100\r\n\r\n{\"agent\":",
+    )
+    .unwrap();
+    // Let the server start reading the body before the signal.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+
+    std::process::Command::new("kill")
+        .args(["-TERM", &server.0.id().to_string()])
+        .status()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !server.exited() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(server.exited(), "server still running 15 s after SIGTERM");
+    assert!(!pid_path.exists(), "PID file left after SIGTERM");
+    drop(half);
+}
+
 #[test]
 fn stop_without_pid_reports_not_running() {
     let dir = TempDir::new().unwrap();

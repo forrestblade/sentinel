@@ -214,6 +214,10 @@ fn start(config_path: PathBuf, host: Option<String>, port: Option<u16>) -> Resul
     result
 }
 
+/// How long requests in flight may take to finish after SIGTERM or SIGINT.
+/// A client that never finishes its request is not waited for longer.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Loads the keys, state and chain, then serves until the server stops.
 fn serve(config: crate::config::SentinelConfig, host: &str, port: u16) -> Result<(), String> {
     let app = crate::server::create_app(config).map_err(|error| error.to_string())?;
@@ -222,10 +226,20 @@ fn serve(config: crate::config::SentinelConfig, host: &str, port: u16) -> Result
         let listener = tokio::net::TcpListener::bind((host, port))
             .await
             .map_err(|error| error.to_string())?;
-        axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown_signal())
-            .await
-            .map_err(|error| error.to_string())
+        let (signalled, on_signal) = tokio::sync::oneshot::channel::<()>();
+        let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            let _ = signalled.send(());
+        });
+        tokio::select! {
+            result = server => result.map_err(|error| error.to_string()),
+            () = async {
+                if on_signal.await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+                tokio::time::sleep(SHUTDOWN_GRACE).await;
+            } => Ok(()),
+        }
     })
 }
 
