@@ -609,3 +609,20 @@ def test_daemon_start_reports_a_server_that_does_not_answer(tmp_path, monkeypatc
     assert result.output == ("Sentinel started in background (PID 4242) but is not answering "
                              "on 127.0.0.1:9811 after 15 s.\n")
     assert len(spawned) == 1 and spawned[0]["start_new_session"] is True
+
+
+@pytest.mark.parametrize("given, expected", [
+    ((None, None), ("127.0.0.1", 9812)),
+    (("0.0.0.0", 9813), ("0.0.0.0", 9813)),
+])
+def test_server_binds_the_configured_address(tmp_path, monkeypatch, given, expected):
+    """Without --host and --port the server takes them from the config;
+    aiohttp's own default would listen on every interface at 8080."""
+    from sentinel import server
+
+    bound = []
+    monkeypatch.setattr(server.web, "run_app",
+                        lambda app, host, port, **kwargs: bound.append((host, port)))
+    config, _ = _initialised_on(tmp_path, 9812)
+    server.run_server(config, *given)
+    assert bound == [expected]
