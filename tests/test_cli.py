@@ -734,6 +734,25 @@ def test_stop_keeps_the_pid_file_of_a_server_that_does_not_exit(tmp_path, posing
     assert pid_path.read_text() == f"{server.pid}\n"
 
 
+def test_stop_keeps_a_pid_file_a_new_start_wrote_meanwhile(tmp_path, monkeypatch):
+    """A start that wrote its own PID file after the stopped server removed its
+    one keeps it: stop removes the file only while it holds the stopped PID."""
+    from sentinel import cli as cli_module
+
+    config, data = _initialised(tmp_path)
+    pid_path = data / "sentinel.pid"
+    pid_path.write_text("4242\n")
+    monkeypatch.setattr(cli_module, "_server_check", lambda pid: cli_module.SENTINEL)
+    monkeypatch.setattr(cli_module, "_is_process_running", lambda pid: True)
+    # The server's exit and a new start, between stop's SIGTERM and its cleanup.
+    monkeypatch.setattr(cli_module, "_terminate_process",
+                        lambda pid: pid_path.write_text("99999\n"))
+    result = _run("--config", str(config), "stop")
+    assert result.exit_code == 0, result.output
+    assert result.output == "Sentinel stopped (PID 4242).\n"
+    assert pid_path.read_text() == "99999\n"
+
+
 def test_stop_reports_a_server_gone_before_the_sigterm_as_stale(tmp_path, monkeypatch):
     """A server that exits between the check and the SIGTERM was not running:
     stop says so, not "stopped", and removes the stale PID file."""

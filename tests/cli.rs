@@ -1053,6 +1053,39 @@ fn stop_reports_a_server_gone_before_the_sigterm_as_stale() {
     assert!(!pid_path.exists());
 }
 
+/// A start that wrote its own PID file after the stopped server removed its
+/// one keeps it: stop removes the file only while it holds the stopped PID.
+#[cfg(unix)]
+#[test]
+fn stop_keeps_a_pid_file_a_new_start_wrote_meanwhile() {
+    let dir = TempDir::new().unwrap();
+    let config_path = write_config(&dir);
+    let config = load_config(&config_path).unwrap();
+    let data_dir = std::path::PathBuf::from(&config.server.data_dir);
+    fs::create_dir_all(&data_dir).unwrap();
+    let pid_path = data_dir.join("sentinel.pid");
+    // On -TERM the fake `kill` writes another PID, as the server's exit and a
+    // new start would; every process is alive to it.
+    let (path, _) = path_with_fake_kill_exiting(
+        &dir,
+        &format!(
+            "[ \"$1\" = -TERM ] && echo 99999 > '{}'\nexit 0",
+            pid_path.display()
+        ),
+    );
+    let server = Bystander::fake_server();
+    let pid = server.pid();
+    fs::write(&pid_path, &pid).unwrap();
+
+    bin()
+        .env("PATH", path)
+        .args(["--config", config_path.to_str().unwrap(), "stop"])
+        .assert()
+        .success()
+        .stdout(format!("Sentinel stopped (PID {pid}).\n"));
+    assert_eq!(fs::read_to_string(&pid_path).unwrap(), "99999\n");
+}
+
 /// A PID file that does not hold a positive integer is reported, not taken
 /// for a stale one. PID 0 must never reach `kill`: `kill -TERM 0` signals the
 /// whole process group, the test runner's included. A fake `kill` stands in,
