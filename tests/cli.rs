@@ -376,6 +376,33 @@ fn start_missing_config_exits_nonzero() {
 /// Polls `ready` every 100 ms for up to 30 s. Generous, because a slow or
 /// emulated runner can take seconds to start the server; a healthy one is
 /// ready on the first tries and the wait ends there.
+/// A real `sentinel start`, killed and reaped when it goes out of scope, so a
+/// test that panics halfway does not leave the server running.
+struct Server(std::process::Child);
+
+impl Server {
+    fn start(config_path: &std::path::Path) -> Self {
+        Server(
+            std::process::Command::new(assert_cmd::cargo::cargo_bin("sentinel"))
+                .args(["--config", config_path.to_str().unwrap(), "start"])
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    #[cfg(unix)]
+    fn exited(&mut self) -> bool {
+        self.0.try_wait().unwrap().is_some()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn wait_until(mut ready: impl FnMut() -> bool) -> bool {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while std::time::Instant::now() < deadline {
@@ -402,11 +429,7 @@ fn start_serves_health_endpoint() {
     // A stale PID file, as Ctrl+C leaves it, does not stop the start.
     fs::write(data_dir.join("sentinel.pid"), "99999999").unwrap();
 
-    let exe = assert_cmd::cargo::cargo_bin("sentinel");
-    let mut child = std::process::Command::new(exe)
-        .args(["--config", config_path.to_str().unwrap(), "start"])
-        .spawn()
-        .unwrap();
+    let _server = Server::start(&config_path);
 
     let mut response = String::new();
     wait_until(|| {
@@ -424,8 +447,6 @@ fn start_serves_health_endpoint() {
         response.contains("\"status\":\"ok\"")
     });
 
-    let _ = child.kill();
-    let _ = child.wait();
     assert!(response.contains("\"status\":\"ok\""), "{response}");
 }
 
@@ -993,11 +1014,7 @@ fn stop_terminates_running_server() {
     fs::create_dir_all(&data_dir).unwrap();
     generate_keypair(&data_dir.join("keys")).unwrap();
 
-    let exe = assert_cmd::cargo::cargo_bin("sentinel");
-    let mut child = std::process::Command::new(exe)
-        .args(["--config", config_path.to_str().unwrap(), "start"])
-        .spawn()
-        .unwrap();
+    let mut server = Server::start(&config_path);
 
     let pid_path = data_dir.join("sentinel.pid");
     wait_until(|| pid_path.exists() && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
@@ -1007,12 +1024,7 @@ fn stop_terminates_running_server() {
         .output()
         .unwrap();
 
-    // Kill a server stop missed before any assert, or it outlives the test.
-    let exited = wait_until(|| child.try_wait().unwrap().is_some());
-    if !exited {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
+    let exited = wait_until(|| server.exited());
     assert!(stop.status.success(), "{stop:?}");
     assert!(
         String::from_utf8_lossy(&stop.stdout).contains("Sentinel stopped"),
@@ -1038,11 +1050,7 @@ fn server_removes_its_pid_file_on_sigterm_and_sigint() {
         fs::create_dir_all(&data_dir).unwrap();
         generate_keypair(&data_dir.join("keys")).unwrap();
 
-        let exe = assert_cmd::cargo::cargo_bin("sentinel");
-        let mut child = std::process::Command::new(exe)
-            .args(["--config", config_path.to_str().unwrap(), "start"])
-            .spawn()
-            .unwrap();
+        let mut server = Server::start(&config_path);
         let pid_path = data_dir.join("sentinel.pid");
         wait_until(|| {
             pid_path.exists() && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
@@ -1059,14 +1067,10 @@ fn server_removes_its_pid_file_on_sigterm_and_sigint() {
         let _silent = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
 
         std::process::Command::new("kill")
-            .args([signal, &child.id().to_string()])
+            .args([signal, &server.0.id().to_string()])
             .status()
             .unwrap();
-        let exited = wait_until(|| child.try_wait().unwrap().is_some());
-        if !exited {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        let exited = wait_until(|| server.exited());
         assert!(exited, "server still running after kill {signal}");
         assert!(!pid_path.exists(), "PID file left after kill {signal}");
     }
