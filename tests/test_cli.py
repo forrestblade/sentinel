@@ -925,3 +925,38 @@ def test_windows_process_check_counts_an_exited_process_as_gone(monkeypatch, han
                         raising=False)
     assert cli_module._is_process_running(4242) is running
     assert kernel32.closed == ([handle] if handle else [])
+
+
+def test_files_the_rust_side_wrote_are_read_as_utf8_whatever_the_locale(tmp_path):
+    """The Rust server writes state.json and receipts unescaped, so a state or
+    tool name outside ASCII lands in them as UTF-8. Python read both in the
+    locale's encoding (cp1252 on a usual Windows): status failed or showed
+    another name, and the FSM reset to its initial state. Run here under an
+    ASCII locale, the nearest a Mac or Linux gets to that."""
+    import json
+    import subprocess
+
+    data = tmp_path / "data"
+    config = tmp_path / "sentinel.yaml"
+    config.write_text(
+        f"server: {{data_dir: '{data}'}}\n"
+        "fsm: {initial_state: idle, states: {idle: {}, prüfen: {}}}\n", encoding="utf-8")
+    assert _run("--config", str(config), "init", "--data-dir", str(data)).exit_code == 0
+    state = {"current": "prüfen", "previous": "idle", "entered_at": 1.0, "transition_count": 1}
+    (data / "state.json").write_bytes(json.dumps(state, ensure_ascii=False).encode("utf-8"))
+    (data / "receipts.jsonl").write_bytes('{"tool_name":"lesen_ü"}\n'.encode("utf-8"))
+    env = {**os.environ, "LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0",
+           "PYTHONIOENCODING": "utf-8"}
+    for command, line in [("status", "State:  prüfen"), ("status", "Chain:  1 receipts"),
+                          ("state", "Current state: prüfen")]:
+        result = subprocess.run([sys.executable, "-m", "sentinel.cli", "--config", str(config),
+                                 command], capture_output=True, env=env, timeout=60)
+        out = result.stdout.decode("utf-8") + result.stderr.decode("utf-8")
+        assert result.returncode == 0, out
+        assert line in out, out
+    code = ("import sys; from pathlib import Path; from sentinel.config import load_config; "
+            "from sentinel.fsm import SentinelFSM; c = load_config(Path(sys.argv[1])); "
+            "print(SentinelFSM(c.fsm, Path(sys.argv[2])).get_state().current.encode())")
+    result = subprocess.run([sys.executable, "-c", code, str(config), str(data / "state.json")],
+                            capture_output=True, env=env, timeout=60)
+    assert result.stdout.strip() == repr("prüfen".encode()).encode(), result

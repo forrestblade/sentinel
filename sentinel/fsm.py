@@ -33,7 +33,7 @@ class SentinelFSM:
 
     def _load_or_init(self) -> FSMState:
         if self._state_path.exists():
-            data = json.loads(self._state_path.read_text())
+            data = json.loads(self._state_path.read_text(encoding="utf-8"))
             state = FSMState.from_dict(data)
             if state.current in self._config.states:
                 return state

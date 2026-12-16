@@ -345,7 +345,7 @@ def _load_keys(key_dir: Path):
 
 def _read_state(state_path: Path) -> dict:
     try:
-        state = json.loads(state_path.read_text())
+        state = json.loads(state_path.read_text(encoding="utf-8"))
         if not isinstance(state, dict):
             raise ValueError("not a JSON object")
         for field in ("current", "transition_count"):
@@ -615,7 +615,8 @@ def status(ctx: click.Context) -> None:
     # Chain
     chain_path = data_dir / "receipts.jsonl"
     if chain_path.exists():
-        count = sum(1 for line in open(chain_path) if line.strip())
+        with open(chain_path, encoding="utf-8", errors="replace") as chain_file:
+            count = sum(1 for line in chain_file if line.strip())
         click.echo(f"Chain:  {count} receipts")
     else:
         click.echo("Chain:  empty")
