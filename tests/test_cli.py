@@ -497,3 +497,26 @@ def test_daemon_start_reports_a_server_that_exits(tmp_path):
     _assert_message(result, "Sentinel exited during start (exit code 1)")
     assert "without --daemon" in result.output
     assert not (data / "sentinel.pid").exists()
+
+
+@pytest.mark.parametrize("command, message", [
+    ("start", "Config not found: {config}\nRun 'sentinel init' first."),
+    ("stop", "Config not found."),
+    ("status", "Not initialized. Run 'sentinel init'."),
+])
+def test_missing_config_is_a_message_and_exit_1(tmp_path, command, message):
+    config = tmp_path / "sentinel.yaml"
+    result = _run("--config", str(config), command)
+    assert result.exit_code == 1, result.output
+    assert result.output == message.format(config=config) + "\n"
+
+
+def test_stop_and_status_without_a_pid_file(tmp_path, no_signals):
+    config, _ = _initialised(tmp_path)
+    stop = _run("--config", str(config), "stop")
+    assert stop.exit_code == 0, stop.output
+    assert stop.output == "Sentinel is not running (no PID file).\n"
+    status = _run("--config", str(config), "status")
+    assert status.exit_code == 0, status.output
+    assert status.output.startswith("Server: not running\n"), status.output
+    assert no_signals == []
