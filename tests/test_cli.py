@@ -363,6 +363,7 @@ def test_a_process_run_as_sentinel_start_counts_as_the_server(tmp_path, fake_ser
     assert f"Server: running (PID {pid})" in status.output, status.output
     start = _run("--config", str(config), "start")
     _assert_message(start, f"Sentinel already running (PID {pid})")
+    assert start.output == f"Sentinel already running (PID {pid})\n"
     stop = _run("--config", str(config), "stop")
     assert stop.output == f"Sentinel stopped (PID {pid}).\n"
     assert fake_server.wait(timeout=10) is not None
