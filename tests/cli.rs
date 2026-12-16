@@ -585,6 +585,24 @@ fn start_replaces_a_stale_pid_file_and_removes_its_own_on_failure() {
     assert!(!pid_path.exists());
 }
 
+/// A start that fails before serving, here because there are no keys, does
+/// not leave its own PID file behind for the next start to puzzle over.
+#[test]
+fn start_without_keys_removes_its_pid_file() {
+    let dir = TempDir::new().unwrap();
+    let config_path = write_config(&dir);
+    let config = load_config(&config_path).unwrap();
+    let data_dir = std::path::PathBuf::from(&config.server.data_dir);
+    fs::create_dir_all(&data_dir).unwrap();
+
+    bin()
+        .args(["--config", config_path.to_str().unwrap(), "start"])
+        .timeout(std::time::Duration::from_secs(10))
+        .assert()
+        .failure();
+    assert!(!data_dir.join("sentinel.pid").exists());
+}
+
 /// `stop` signals only a Sentinel server. A PID that now belongs to another
 /// program (after a reboot, say) is left alone. So is the PID file: from the
 /// command line alone, another program and a renamed server look the same.

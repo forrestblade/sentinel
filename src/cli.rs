@@ -209,19 +209,23 @@ fn start(config_path: PathBuf, host: Option<String>, port: Option<u16>) -> Resul
     }
     fs::write(&pid_path, std::process::id().to_string()).map_err(|error| error.to_string())?;
 
+    let result = serve(config, &bind_host, bind_port);
+    remove_own_pid_file(&pid_path);
+    result
+}
+
+/// Loads the keys, state and chain, then serves until the server stops.
+fn serve(config: crate::config::SentinelConfig, host: &str, port: u16) -> Result<(), String> {
     let app = crate::server::create_app(config).map_err(|error| error.to_string())?;
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
-    let result = runtime.block_on(async move {
-        let listener = tokio::net::TcpListener::bind((bind_host.as_str(), bind_port))
+    runtime.block_on(async move {
+        let listener = tokio::net::TcpListener::bind((host, port))
             .await
             .map_err(|error| error.to_string())?;
         axum::serve(listener, app)
             .await
             .map_err(|error| error.to_string())
-    });
-
-    remove_own_pid_file(&pid_path);
-    result
+    })
 }
 
 /// Removes the PID file if it still holds this process's PID; another start
