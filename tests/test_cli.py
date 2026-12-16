@@ -121,6 +121,11 @@ def test_start_replaces_a_bad_pid_file(tmp_path, no_signals, monkeypatch, pid):
     assert not (data / "sentinel.pid").exists()
 
 
+# EPERM from os.kill(pid, 0) is a POSIX answer; on Windows the CLI asks
+# OpenProcess and never calls os.kill.
+posix_kill = pytest.mark.skipif(os.name == "nt", reason="Windows asks OpenProcess, not os.kill")
+
+
 @pytest.fixture
 def not_permitted(monkeypatch):
     """os.kill as for another user's process, such as PID 1: PermissionError.
@@ -135,6 +140,7 @@ def not_permitted(monkeypatch):
     return calls
 
 
+@posix_kill
 def test_stop_reports_a_pid_it_may_not_signal_as_stale(tmp_path, not_permitted):
     config, data = _initialised(tmp_path)
     (data / "sentinel.pid").write_text("1\n")
@@ -145,6 +151,7 @@ def test_stop_reports_a_pid_it_may_not_signal_as_stale(tmp_path, not_permitted):
     assert not_permitted == [(1, 0)], "stop sent a signal, not only the check"
 
 
+@posix_kill
 def test_status_reports_a_pid_it_may_not_signal_as_stale(tmp_path, not_permitted):
     config, data = _initialised(tmp_path)
     (data / "sentinel.pid").write_text("1\n")
@@ -153,6 +160,7 @@ def test_status_reports_a_pid_it_may_not_signal_as_stale(tmp_path, not_permitted
     assert "Server: not running (stale PID)" in result.output
 
 
+@posix_kill
 def test_start_replaces_a_pid_file_naming_another_users_process(tmp_path, not_permitted,
                                                                  monkeypatch):
     config, data = _initialised(tmp_path)
@@ -574,7 +582,7 @@ def test_daemon_start_returns_once_the_server_answers(tmp_path):
         stop = _run("--config", str(config), "stop")
         survived = pid is not None and not _child_ended(pid, timeout=10)
         if survived:
-            os.kill(pid, signal.SIGKILL)
+            os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))  # TerminateProcess on Windows
             _child_ended(pid, timeout=10)
     assert stop.exit_code == 0, stop.output
     assert not survived, f"the server (PID {pid}) was still running after stop"
@@ -582,9 +590,18 @@ def test_daemon_start_returns_once_the_server_answers(tmp_path):
 
 
 def _child_ended(pid, timeout):
-    """Whether our child `pid` has exited, reaping it, within `timeout` s."""
+    """Whether our child `pid` has exited, reaping it, within `timeout` s.
+    Windows has no waitpid by PID; there the CLI's own check answers."""
     deadline = time.monotonic() + timeout
     while True:
+        if os.name == "nt":
+            from sentinel.cli import _is_process_running
+            if not _is_process_running(pid):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+            continue
         try:
             if os.waitpid(pid, os.WNOHANG)[0] == pid:
                 return True
@@ -683,6 +700,7 @@ def test_the_largest_pid_is_checked_not_refused(tmp_path, no_signals):
     assert no_signals == [2147483647]
 
 
+@posix_only
 def test_a_command_line_it_cannot_read_is_left_alone(tmp_path, monkeypatch):
     signals = []
     monkeypatch.setattr("sentinel.cli._is_process_running", lambda pid: True)
