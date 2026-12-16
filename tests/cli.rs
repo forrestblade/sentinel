@@ -773,6 +773,7 @@ fn stop_refuses_an_invalid_pid_and_removes_the_pid_file() {
         "-5",
         "",
         "1.5",
+        "+5",
         "2147483648",
         "4294967294",
         "4294967295",

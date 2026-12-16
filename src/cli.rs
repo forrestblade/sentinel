@@ -291,8 +291,12 @@ fn read_pid(pid_path: &std::path::Path) -> Option<i32> {
 /// A PID from the PID file's text, or None unless it is a positive pid_t.
 /// `kill` treats 0 as the process group and negative numbers as groups or
 /// every process; Linux `kill` turns 4294967295 into -1, so a number that
-/// fits u32 but not i32 is refused too.
+/// fits u32 but not i32 is refused too. Digits only, as in Python's
+/// `_read_pid`: Rust's parse alone would take "+5" for 5.
 fn parse_pid(text: &str) -> Option<i32> {
+    if !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
     text.parse::<i32>().ok().filter(|pid| *pid > 0)
 }
 
