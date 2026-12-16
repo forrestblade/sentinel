@@ -509,10 +509,7 @@ fn server_with_a_half_sent_request() -> (
 #[test]
 fn server_stops_soon_after_sigterm_despite_a_half_sent_request() {
     let (mut server, pid_path, half, _config, _dir) = server_with_a_half_sent_request();
-    std::process::Command::new("kill")
-        .args(["-TERM", &server.0.id().to_string()])
-        .status()
-        .unwrap();
+    send_signal(server.0.id(), SIGTERM);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while !server.exited() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -528,13 +525,8 @@ fn server_stops_soon_after_sigterm_despite_a_half_sent_request() {
 #[test]
 fn a_second_sigterm_ends_the_graceful_shutdown_at_once() {
     let (mut server, pid_path, half, _config, _dir) = server_with_a_half_sent_request();
-    let pid = server.0.id().to_string();
-    let term = || {
-        std::process::Command::new("kill")
-            .args(["-TERM", &pid])
-            .status()
-            .unwrap()
-    };
+    let pid = server.0.id();
+    let term = || send_signal(pid, SIGTERM);
     term();
     std::thread::sleep(std::time::Duration::from_millis(500));
     assert!(
@@ -1349,6 +1341,24 @@ fn status_sees_a_live_server_when_kill_cannot_run() {
         )));
 }
 
+#[cfg(unix)]
+const SIGINT: std::ffi::c_int = 2;
+#[cfg(unix)]
+const SIGTERM: std::ffi::c_int = 15;
+
+/// Sends a signal through kill(2), not the `kill` program, which systems
+/// without procps (Debian slim) do not have.
+#[cfg(unix)]
+fn send_signal(pid: u32, signal: std::ffi::c_int) {
+    unsafe extern "C" {
+        fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    let pid = std::ffi::c_int::try_from(pid).unwrap();
+    assert!(pid > 0);
+    // SAFETY: kill takes two integers and touches none of our memory.
+    assert_eq!(unsafe { kill(pid, signal) }, 0, "kill({pid}, {signal})");
+}
+
 /// Whether the tests run as root, for whom PID 1 is not another user's.
 #[cfg(unix)]
 fn is_root() -> bool {
@@ -1403,7 +1413,7 @@ fn a_pid_of_another_user_reads_the_same_without_a_kill_program() {
 #[cfg(unix)]
 #[test]
 fn server_removes_its_pid_file_on_sigterm_and_sigint() {
-    for signal in ["-TERM", "-INT"] {
+    for (signal, name) in [(SIGTERM, "SIGTERM"), (SIGINT, "SIGINT")] {
         let dir = TempDir::new().unwrap();
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = std_listener.local_addr().unwrap().port();
@@ -1430,13 +1440,10 @@ fn server_removes_its_pid_file_on_sigterm_and_sigint() {
         idle.read_exact(&mut first).unwrap();
         let _silent = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
 
-        std::process::Command::new("kill")
-            .args([signal, &server.0.id().to_string()])
-            .status()
-            .unwrap();
+        send_signal(server.0.id(), signal);
         let exited = wait_until(|| server.exited());
-        assert!(exited, "server still running after kill {signal}");
-        assert!(!pid_path.exists(), "PID file left after kill {signal}");
+        assert!(exited, "server still running after {name}");
+        assert!(!pid_path.exists(), "PID file left after {name}");
     }
 }
 
