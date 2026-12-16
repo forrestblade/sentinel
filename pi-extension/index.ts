@@ -1,5 +1,8 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { spawn } from "node:child_process";
+import { closeSync, openSync, readFileSync, unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const SENTINEL_URL = process.env.SENTINEL_URL ?? "http://127.0.0.1:9800";
 const SENTINEL_COMMAND = process.env.SENTINEL_COMMAND ?? "sentinel";
@@ -64,23 +67,64 @@ async function waitHealthy(timeoutMs = 5000, stepMs = 100, gaveUp: () => boolean
   return healthy();
 }
 
-type StartAttempt = { error?: Error };
+type StartAttempt = { error?: Error; done(): void };
+
+// The most of start's error output shown in pi's warning.
+const START_ERROR_MAX = 400;
 
 function startSentinel(): StartAttempt {
-  const attempt: StartAttempt = {};
+  // start's stderr goes to a file, not a pipe: a pipe closes with pi, and the
+  // server must not die writing to it later. Read if start exits, removed when
+  // the attempt is done; a running server keeps its handle to the unlinked file.
+  const logPath = join(tmpdir(), `pi-sentinel-start-${process.pid}-${Date.now()}.log`);
+  let log: number | "ignore" = "ignore";
+  try {
+    log = openSync(logPath, "w", 0o600);
+  } catch {
+    // No log: start's error is then reported by its exit code alone.
+  }
+  const attempt: StartAttempt = {
+    done() {
+      try {
+        unlinkSync(logPath);
+      } catch {
+        // Not created, or Windows will not remove a file the server holds open.
+      }
+    },
+  };
   const args = SENTINEL_CONFIG ? ["--config", SENTINEL_CONFIG, "start"] : ["start"];
-  const child = spawn(SENTINEL_COMMAND, args, {
-    detached: true,
-    stdio: "ignore",
-    windowsHide: true,
-    shell: process.platform === "win32",
-  });
-  // Without a listener a missing command (ENOENT) is an uncaught exception in pi.
-  child.on("error", (error) => {
-    attempt.error = error;
-  });
-  child.unref();
+  try {
+    const child = spawn(SENTINEL_COMMAND, args, {
+      detached: true,
+      stdio: ["ignore", "ignore", log],
+      windowsHide: true,
+      shell: process.platform === "win32",
+    });
+    // Without a listener a missing command (ENOENT) is an uncaught exception in pi.
+    child.on("error", (error) => {
+      attempt.error = error;
+    });
+    // A start that exits before the server answers has given up (the PID file
+    // names another program, the port is taken, no keys): say why.
+    child.on("exit", (code, signal) => {
+      attempt.error ??= new Error(startFailure(logPath, code, signal));
+    });
+    child.unref();
+  } finally {
+    if (typeof log === "number") closeSync(log);
+  }
   return attempt;
+}
+
+function startFailure(logPath: string, code: number | null, signal: string | null) {
+  let text = "";
+  try {
+    text = readFileSync(logPath, "utf8").split(/\s*\n\s*/).filter(Boolean).join(" ");
+  } catch {
+    // Fall back to the exit code.
+  }
+  if (text.length > START_ERROR_MAX) text = `${text.slice(0, START_ERROR_MAX)}…`;
+  return text || (signal ? `killed by ${signal}` : `exited with code ${code}`);
 }
 
 function formatTransitions(transitions: Transition[] = []) {
@@ -236,7 +280,9 @@ export default function (pi: ExtensionAPI) {
     let attempt: StartAttempt | undefined;
     if (!(await healthy())) attempt = startSentinel();
 
-    if (await waitHealthy(attempt ? 5000 : 0, 100, () => attempt?.error !== undefined)) {
+    const up = await waitHealthy(attempt ? 5000 : 0, 100, () => attempt?.error !== undefined);
+    attempt?.done();
+    if (up) {
       warnedDown = false;
       try {
         await registerSession(ctx, event.reason);
