@@ -728,6 +728,36 @@ fn stop_signals_a_process_run_as_sentinel_start() {
     );
 }
 
+/// A server that exits between the check and the SIGTERM (the fake `kill`
+/// finds it with `-0`, then fails `-TERM`) was not running: stop says so,
+/// not "stopped", and removes the stale PID file.
+#[cfg(unix)]
+#[test]
+fn stop_reports_a_server_gone_before_the_sigterm_as_stale() {
+    let dir = TempDir::new().unwrap();
+    let (path, kill_log) = path_with_fake_kill_exiting(&dir, "[ \"$1\" = -0 ]");
+    let config_path = write_config(&dir);
+    let config = load_config(&config_path).unwrap();
+    let data_dir = std::path::PathBuf::from(&config.server.data_dir);
+    fs::create_dir_all(&data_dir).unwrap();
+    let server = Bystander::fake_server();
+    let pid = server.pid();
+    let pid_path = data_dir.join("sentinel.pid");
+    fs::write(&pid_path, &pid).unwrap();
+
+    bin()
+        .env("PATH", path)
+        .args(["--config", config_path.to_str().unwrap(), "stop"])
+        .assert()
+        .success()
+        .stdout("Sentinel was not running (stale PID file).\n");
+    assert_eq!(
+        fs::read_to_string(&kill_log).unwrap(),
+        format!("-0 {pid}\n-TERM {pid}\n")
+    );
+    assert!(!pid_path.exists());
+}
+
 /// A PID file that does not hold a positive integer is reported, not taken
 /// for a stale one. PID 0 must never reach `kill`: `kill -TERM 0` signals the
 /// whole process group, the test runner's included. A fake `kill` stands in,

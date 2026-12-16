@@ -139,6 +139,7 @@ def test_stop_reports_a_pid_it_may_not_signal_as_stale(tmp_path, not_permitted):
     assert result.exit_code == 0, result.output
     assert "Sentinel was not running (stale PID file)." in result.output
     assert not (data / "sentinel.pid").exists()
+    assert not_permitted == [(1, 0)], "stop sent a signal, not only the check"
 
 
 def test_status_reports_a_pid_it_may_not_signal_as_stale(tmp_path, not_permitted):
@@ -561,3 +562,21 @@ def test_a_command_line_it_cannot_read_is_left_alone(tmp_path, monkeypatch):
     assert stop.output == _left_alone(4242, program, pid_path)
     assert signals == []
     assert pid_path.exists()
+
+
+def test_stop_reports_a_server_gone_before_the_sigterm_as_stale(tmp_path, monkeypatch):
+    """A server that exits between the check and the SIGTERM was not running:
+    stop says so, not "stopped", and removes the stale PID file."""
+    from sentinel import cli as cli_module
+
+    def gone(pid):
+        raise ProcessLookupError(3, "No such process")
+
+    monkeypatch.setattr(cli_module, "_server_check", lambda pid: cli_module.SENTINEL)
+    monkeypatch.setattr(cli_module, "_terminate_process", gone)
+    config, data = _initialised(tmp_path)
+    (data / "sentinel.pid").write_text("4242\n")
+    result = _run("--config", str(config), "stop")
+    assert result.exit_code == 0, result.output
+    assert result.output == "Sentinel was not running (stale PID file).\n"
+    assert not (data / "sentinel.pid").exists()
