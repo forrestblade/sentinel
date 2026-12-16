@@ -214,6 +214,103 @@ def _left_alone(pid, program, pid_path):
 posix_only = pytest.mark.skipif(os.name == "nt", reason="Windows keeps the old check")
 
 
+def _written_ago(path, secs):
+    import time
+
+    when = time.time() - secs
+    os.utime(path, (when, when))
+
+
+start_time_known = pytest.mark.skipif(sys.platform not in ("darwin", "linux"),
+                                      reason="start times are read on macOS and Linux only")
+
+
+@start_time_known
+def test_a_pid_file_older_than_its_process_is_stale(tmp_path, bystander, monkeypatch):
+    """The server writes its PID file after it starts, so a process that
+    started clearly after the file was written did not write it (a reboot, or
+    a kill that left the file). start, stop and status take the file for
+    stale; the other program is not signalled."""
+    import time
+
+    config, data = _initialised(tmp_path)
+    pid_path = data / "sentinel.pid"
+    pid_path.write_text(f"{bystander.pid}\n")
+    _written_ago(pid_path, 3600)
+    status = _run("--config", str(config), "status")
+    assert "Server: not running (stale PID)" in status.output
+
+    started = []
+    monkeypatch.setattr("sentinel.server.run_server", lambda *args: started.append(args))
+    result = _run("--config", str(config), "start")
+    assert result.exit_code == 0, result.output
+    assert len(started) == 1
+    assert not pid_path.exists()
+
+    pid_path.write_text(f"{bystander.pid}\n")
+    _written_ago(pid_path, 3600)
+    stop = _run("--config", str(config), "stop")
+    assert stop.exit_code == 0, stop.output
+    assert stop.output == "Sentinel was not running (stale PID file).\n"
+    assert not pid_path.exists()
+    time.sleep(0.2)
+    assert bystander.poll() is None, "another program was signalled"
+
+
+@posix_only
+def test_a_pid_file_written_just_before_its_process_is_left_alone(tmp_path, bystander):
+    """File times can be a second or two coarse, so a process that started
+    a moment after the file was written may still be a renamed server."""
+    config, data = _initialised(tmp_path)
+    pid_path = data / "sentinel.pid"
+    pid_path.write_text(f"{bystander.pid}\n")
+    _written_ago(pid_path, 1)
+    stop = _run("--config", str(config), "stop")
+    assert stop.output == _left_alone(bystander.pid, '"sleep"', pid_path)
+    assert pid_path.exists()
+    assert bystander.poll() is None
+
+
+@start_time_known
+def test_process_start_time_of_this_process_pid_1_and_none():
+    import time
+
+    from sentinel.cli import _process_start_time
+
+    own = _process_start_time(os.getpid())
+    assert own is not None and 0 <= time.time() - own < 600
+    init = _process_start_time(1)
+    assert init is not None and init <= own
+    assert _process_start_time(2**31 - 1) is None
+
+
+@start_time_known
+def test_started_after_written_compares_with_the_pid_file_mtime(tmp_path):
+    from sentinel.cli import _process_start_time, _started_after_written
+
+    path = tmp_path / "sentinel.pid"
+    path.write_text("1")
+    started = _process_start_time(os.getpid())
+    for before, stale in [(3, True), (1, False), (-60, False)]:
+        os.utime(path, (started - before, started - before))
+        assert _started_after_written(os.getpid(), path) is stale, before
+    assert _started_after_written(os.getpid(), tmp_path / "none") is False
+
+
+def test_linux_start_time_reads_field_22_after_the_name():
+    """As the Rust test: the command name may hold spaces and a ')'."""
+    from sentinel.cli import _linux_start_time
+
+    stat = ("4242 (a) b (c) S 1 4242 4242 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 12345 1000 50 "
+            "18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 3 0 0")
+    proc_stat = "cpu  1 2 3\nbtime 1700000000\nprocesses 9\n"
+    assert _linux_start_time(stat, proc_stat, 100) == pytest.approx(1_700_000_123.45)
+    assert _linux_start_time(stat, proc_stat, 0) is None
+    assert _linux_start_time(stat, "cpu 1 2 3\n", 100) is None
+    assert _linux_start_time("4242 (a b c", proc_stat, 100) is None
+    assert _linux_start_time("4242 (a) S 1 2", proc_stat, 100) is None
+
+
 @posix_only
 def test_stop_leaves_another_program_with_the_pid_alone(tmp_path, bystander):
     import time

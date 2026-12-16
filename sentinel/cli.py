@@ -99,6 +99,79 @@ def _parse_procargs2(raw: bytes) -> list[str] | None:
     return args if rest and len(args) == argc else None
 
 
+# How much later than the PID file's mtime a process must have started to
+# count as another program. The server writes its file after it starts, so
+# its own start is never later; the slack covers file times that are a second
+# or two coarse (HFS+, FAT) and Linux's whole-second boot time.
+START_SLACK = 2.0
+
+
+def _started_after_written(pid: int, pid_path: Path) -> bool:
+    """Whether the process started clearly after the PID file was written:
+    then it is not the server that wrote it (the PID was reused, as after a
+    reboot or a kill that left the file). False when either time is unknown."""
+    try:
+        written = pid_path.stat().st_mtime
+    except OSError:
+        return False
+    started = _process_start_time(pid)
+    return started is not None and started > written + START_SLACK
+
+
+def _process_start_time(pid: int) -> float | None:
+    """When the process started, in seconds since the epoch: sysctl
+    KERN_PROC_PID on macOS, /proc on Linux, None elsewhere or when unknown."""
+    if sys.platform == "darwin":
+        return _macos_start_time(pid)
+    if sys.platform == "linux":
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(errors="replace")
+            proc_stat = Path("/proc/stat").read_text(errors="replace")
+        except OSError:
+            return None
+        return _linux_start_time(stat, proc_stat, os.sysconf("SC_CLK_TCK"))
+    return None
+
+
+def _macos_start_time(pid: int) -> float | None:
+    """From a kinfo_proc (648 bytes on 64-bit macOS), which begins with
+    p_starttime, a timeval. Unlike proc_pidinfo this also answers for other
+    users' processes."""
+    import ctypes
+
+    libc = ctypes.CDLL(None)
+    libc.sysctl.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+                            ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+    buffer = ctypes.create_string_buffer(1024)
+    size = ctypes.c_size_t(len(buffer))
+    mib = (ctypes.c_int * 4)(1, 14, 1, pid)  # CTL_KERN, KERN_PROC, KERN_PROC_PID
+    # No such process leaves size at 0.
+    if libc.sysctl(mib, 4, buffer, ctypes.byref(size), None, 0) != 0 or size.value < 648:
+        return None
+    secs = int.from_bytes(buffer.raw[:8], sys.byteorder, signed=True)
+    micros = int.from_bytes(buffer.raw[8:12], sys.byteorder, signed=True)
+    if secs <= 0 or not 0 <= micros < 1_000_000:
+        return None
+    return secs + micros / 1_000_000
+
+
+def _linux_start_time(stat: str, proc_stat: str, ticks: int) -> float | None:
+    """The start time from a /proc/<pid>/stat line (field 22, after the
+    command name in parentheses, which may itself hold spaces and
+    parentheses) and the `btime` line of /proc/stat."""
+    end = stat.rfind(")")
+    fields = stat[end + 1:].split() if end >= 0 else []
+    boot = next((line[6:] for line in proc_stat.splitlines() if line.startswith("btime ")), None)
+    try:
+        start_ticks = int(fields[19])
+        boot_secs = int(boot) if boot is not None else None
+    except (IndexError, ValueError):
+        return None
+    if boot_secs is None or ticks <= 0:
+        return None
+    return boot_secs + start_ticks / ticks
+
+
 def _program_name(arg: str) -> str:
     return arg.replace("\\", "/").rsplit("/", 1)[-1]
 
@@ -148,6 +221,15 @@ def _server_check(pid: int) -> str:
     if _is_server_command(args):
         return SENTINEL
     return f'"{_program_name(args[0])}"'
+
+
+def _check_pid_file(pid: int, pid_path: Path) -> str:
+    """_server_check, but GONE for a process that started after the PID file
+    was written: it did not write it."""
+    check = _server_check(pid)
+    if check != GONE and _started_after_written(pid, pid_path):
+        return GONE
+    return check
 
 
 DAEMON_START_TIMEOUT = 15.0
@@ -362,7 +444,7 @@ def start(ctx: click.Context, host: str | None, port: int | None, daemon: bool) 
 
     if pid_path.exists():
         pid = _read_pid(pid_path)
-        check = _server_check(pid) if pid is not None else GONE
+        check = _check_pid_file(pid, pid_path) if pid is not None else GONE
         if check == SENTINEL:
             click.echo(f"Sentinel already running (PID {pid})", err=True)
             sys.exit(1)
@@ -427,7 +509,7 @@ def stop(ctx: click.Context) -> None:
         text = pid_path.read_text(errors="replace").strip()
         pid_path.unlink()
         raise _UserError(f'Invalid PID in PID file: "{text}" (removed the file)')
-    check = _server_check(pid)
+    check = _check_pid_file(pid, pid_path)
     if check not in (SENTINEL, GONE):
         # It may be a server whose binary has another name: touch nothing.
         click.echo(f"Sentinel may still be running: PID {pid} is {check}, which does not look "
@@ -465,7 +547,7 @@ def status(ctx: click.Context) -> None:
         pid = _read_pid(pid_path)
         if pid is None:
             click.echo("Server: not running (invalid PID file)")
-        elif (check := _server_check(pid)) == SENTINEL:
+        elif (check := _check_pid_file(pid, pid_path)) == SENTINEL:
             click.echo(f"Server: running (PID {pid}) on {config.server.host}:{config.server.port}")
         elif check == GONE:
             click.echo("Server: not running (stale PID)")
