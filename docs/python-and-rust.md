@@ -32,6 +32,18 @@ Neither is marked as the main one yet; see [open questions](open-questions.md). 
 
 `tests/test_parity_live.py` starts both servers as real processes, each set up by its own `sentinel init`, replays the scenarios over HTTP and runs both `sentinel verify` commands on every chain either server wrote, plus the tampered copies. It needs the Rust binary (`SENTINEL_RUST_BIN`, or `cargo` on `PATH` to build it) and is skipped without one.
 
+## Programs they run
+
+What `start`, `stop` and `status` need from the system, beyond the CLI itself:
+
+- **Is the PID alive, and SIGTERM.** Rust runs the `kill` program (`kill -0`, `kill -TERM`) and calls kill(2) itself when it cannot run one: minimal Linux images such as Debian slim have no `kill`, which comes with procps. Python calls `os.kill`. Both count a process they may not signal (another user's, EPERM) as gone.
+- **The process's command line.** `/proc/<pid>/cmdline` on Linux and sysctl on macOS, in both. Elsewhere both run `ps -o args=`; without it the command line is unreadable, so `stop` and `start` touch nothing and say so.
+- **The process's start time.** `/proc` on Linux, sysctl on macOS, no program. Elsewhere it is unknown and the stale check by start time is skipped.
+- **Python's `start --daemon`** runs its own interpreter (`python -m sentinel.cli`), never `sentinel` from `PATH`.
+- **The pi extension** runs `SENTINEL_COMMAND` (default `sentinel`) with `start`; through `cmd.exe` on Windows. If it cannot be run, pi warns with the reason and works on.
+
+Windows, read from the code and never run: Rust asks `tasklist` whether the PID is alive and Python asks `OpenProcess`; both stop with `taskkill /PID <pid> /T /F`, which ends the whole process tree at once with no graceful shutdown, and neither checks the command line or the start time there. Without `tasklist` on `PATH`, Rust would call a live server stale. Without `taskkill`, Rust's `stop` would remove the PID file and say the server was not running, while Python's would fail with a traceback and keep the file.
+
 ## Where they differ
 
 These differences are pinned by the tests above, so a change on either side shows up. None of them has been decided; they are listed in [open questions](open-questions.md).
