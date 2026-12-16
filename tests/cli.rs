@@ -450,12 +450,17 @@ fn start_serves_health_endpoint() {
     assert!(response.contains("\"status\":\"ok\""), "{response}");
 }
 
-/// A client that sends only part of a request does not keep a server that
-/// got SIGTERM alive: the graceful shutdown waits a few seconds, not until
-/// the client leaves, and the PID file is still removed.
+/// A started server with keys, and one client stuck halfway through a
+/// request (headers sent, body short), so a graceful shutdown cannot finish.
+/// Returns the server, the PID file's path, the stuck client and the dir.
 #[cfg(unix)]
-#[test]
-fn server_stops_soon_after_sigterm_despite_a_half_sent_request() {
+fn server_with_a_half_sent_request() -> (
+    Server,
+    std::path::PathBuf,
+    std::net::TcpStream,
+    std::path::PathBuf,
+    TempDir,
+) {
     let dir = TempDir::new().unwrap();
     let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = std_listener.local_addr().unwrap().port();
@@ -466,7 +471,7 @@ fn server_stops_soon_after_sigterm_despite_a_half_sent_request() {
     fs::create_dir_all(&data_dir).unwrap();
     generate_keypair(&data_dir.join("keys")).unwrap();
 
-    let mut server = Server::start(&config_path);
+    let server = Server::start(&config_path);
     let pid_path = data_dir.join("sentinel.pid");
     assert!(wait_until(|| {
         pid_path.exists() && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
@@ -477,9 +482,18 @@ fn server_stops_soon_after_sigterm_despite_a_half_sent_request() {
           Content-Length: 100\r\n\r\n{\"agent\":",
     )
     .unwrap();
-    // Let the server start reading the body before the signal.
+    // Let the server start reading the body before any signal.
     std::thread::sleep(std::time::Duration::from_millis(300));
+    (server, pid_path, half, config_path, dir)
+}
 
+/// A client that sends only part of a request does not keep a server that
+/// got SIGTERM alive: the graceful shutdown waits a few seconds, not until
+/// the client leaves, and the PID file is still removed.
+#[cfg(unix)]
+#[test]
+fn server_stops_soon_after_sigterm_despite_a_half_sent_request() {
+    let (mut server, pid_path, half, _config, _dir) = server_with_a_half_sent_request();
     std::process::Command::new("kill")
         .args(["-TERM", &server.0.id().to_string()])
         .status()
@@ -490,6 +504,43 @@ fn server_stops_soon_after_sigterm_despite_a_half_sent_request() {
     }
     assert!(server.exited(), "server still running 15 s after SIGTERM");
     assert!(!pid_path.exists(), "PID file left after SIGTERM");
+    drop(half);
+}
+
+/// A second SIGTERM (or Ctrl+C) ends a server that is waiting for a stuck
+/// client at once, without the rest of the grace period.
+#[cfg(unix)]
+#[test]
+fn a_second_sigterm_ends_the_graceful_shutdown_at_once() {
+    let (mut server, pid_path, half, _config, _dir) = server_with_a_half_sent_request();
+    let pid = server.0.id().to_string();
+    let term = || {
+        std::process::Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+    };
+    term();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(
+        !server.exited(),
+        "the first SIGTERM did not wait for the client"
+    );
+    term();
+    let sent = std::time::Instant::now();
+    while !server.exited() && sent.elapsed() < std::time::Duration::from_secs(10) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let took = sent.elapsed();
+    assert!(
+        server.exited(),
+        "server still running 10 s after a second SIGTERM"
+    );
+    assert!(
+        took < std::time::Duration::from_millis(2500),
+        "server took {took:?} to exit after the second SIGTERM"
+    );
+    assert!(!pid_path.exists(), "PID file left after the second SIGTERM");
     drop(half);
 }
 

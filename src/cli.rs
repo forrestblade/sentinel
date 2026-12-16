@@ -215,7 +215,8 @@ fn start(config_path: PathBuf, host: Option<String>, port: Option<u16>) -> Resul
 }
 
 /// How long requests in flight may take to finish after SIGTERM or SIGINT.
-/// A client that never finishes its request is not waited for longer.
+/// A client that never finishes its request is not waited for longer, and a
+/// second signal ends the wait at once.
 const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Loads the keys, state and chain, then serves until the server stops.
@@ -226,48 +227,78 @@ fn serve(config: crate::config::SentinelConfig, host: &str, port: u16) -> Result
         let listener = tokio::net::TcpListener::bind((host, port))
             .await
             .map_err(|error| error.to_string())?;
-        let (signalled, on_signal) = tokio::sync::oneshot::channel::<()>();
+        let mut signals = ShutdownSignals::new();
+        // The graceful shutdown hands the signal streams back once it starts,
+        // so the same streams see the second signal.
+        let (signalled, on_signal) = tokio::sync::oneshot::channel::<ShutdownSignals>();
         let server = axum::serve(listener, app).with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            let _ = signalled.send(());
+            signals.next().await;
+            let _ = signalled.send(signals);
         });
         tokio::select! {
             result = server => result.map_err(|error| error.to_string()),
             () = async {
-                if on_signal.await.is_err() {
-                    std::future::pending::<()>().await;
+                let Ok(mut signals) = on_signal.await else {
+                    return std::future::pending::<()>().await;
+                };
+                tokio::select! {
+                    () = tokio::time::sleep(SHUTDOWN_GRACE) => {}
+                    () = signals.next() => {}
                 }
-                tokio::time::sleep(SHUTDOWN_GRACE).await;
             } => Ok(()),
         }
     })
 }
 
-/// Resolves on SIGTERM (kill, logout) or SIGINT (Ctrl+C), so the server
-/// stops serving and `start` removes its PID file instead of dying with it
-/// in place. If a handler cannot be installed, that signal keeps its default
-/// action and kills the process as before.
-async fn shutdown_signal() {
+/// SIGTERM (kill, logout) and SIGINT (Ctrl+C), so the server stops serving
+/// and `start` removes its PID file instead of dying with it in place. If a
+/// handler cannot be installed, that signal keeps its default action and
+/// kills the process as before.
+struct ShutdownSignals {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let wait = |kind: SignalKind| async move {
-            match signal(kind) {
-                Ok(mut stream) => {
-                    stream.recv().await;
-                }
-                Err(_) => std::future::pending::<()>().await,
+    terminate: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    interrupt: Option<tokio::signal::unix::Signal>,
+}
+
+impl ShutdownSignals {
+    fn new() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            ShutdownSignals {
+                terminate: signal(SignalKind::terminate()).ok(),
+                interrupt: signal(SignalKind::interrupt()).ok(),
             }
-        };
-        tokio::select! {
-            () = wait(SignalKind::terminate()) => {}
-            () = wait(SignalKind::interrupt()) => {}
+        }
+        #[cfg(not(unix))]
+        {
+            ShutdownSignals {}
         }
     }
-    #[cfg(not(unix))]
-    {
-        if tokio::signal::ctrl_c().await.is_err() {
-            std::future::pending::<()>().await;
+
+    /// Resolves on the next signal.
+    async fn next(&mut self) {
+        #[cfg(unix)]
+        {
+            async fn recv(stream: Option<&mut tokio::signal::unix::Signal>) {
+                match stream {
+                    Some(stream) => {
+                        stream.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            }
+            tokio::select! {
+                () = recv(self.terminate.as_mut()) => {}
+                () = recv(self.interrupt.as_mut()) => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if tokio::signal::ctrl_c().await.is_err() {
+                std::future::pending::<()>().await;
+            }
         }
     }
 }
