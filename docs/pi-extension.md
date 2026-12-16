@@ -29,7 +29,7 @@ The extension imports only types from pi, so it needs no `npm install` to run. `
 | `agent_end` | `POST /transition` to `idle`. |
 | `session_shutdown` | `POST /session/end` when pi quits or switches session (new, resume, fork). |
 
-Every request fails open: if the server is down, answers with an error or with something that is not JSON, or does not answer within `SENTINEL_TIMEOUT_MS`, the tool runs and pi shows one warning, "Sentinel off; fail-open". If auto-start cannot run `SENTINEL_COMMAND` at all (not installed), the warning says so and the extension stops waiting at once. A transition to a state the config does not define fails the same quiet way and the state stays where it was.
+Every request fails open: if the server is down, answers with an error or with something that is not JSON, or does not answer within `SENTINEL_TIMEOUT_MS`, the tool runs and pi shows one warning, "Sentinel off; fail-open". If auto-start cannot run `SENTINEL_COMMAND` at all (not installed), or `start` exits before the server answers (the PID file names a program that may be a renamed server, the port is taken, no keys), the warning gives the reason, with `start`'s own error, and the extension stops waiting at once. That error is written to a file in the temp directory, removed once the start has succeeded or failed. A transition to a state the config does not define fails the same quiet way and the state stays where it was.
 
 ### State guesses
 
@@ -104,6 +104,6 @@ npm test            # node --test, straight from TypeScript (Node 22.19 or newer
 npm run typecheck
 ```
 
-`test/infer.test.ts` covers the two state-guess tables above, including the order rules are tried in. A few cases are pinned as they are, not as anyone wants them ([open questions](open-questions.md#9-state-guesses-that-are-probably-wrong)). `test/extension.test.ts`, `test/autostart.test.ts` and `test/timeout.test.ts` load the extension into a fake pi with a fake `fetch` and check gating, the order of transition and gate, and every fail-open path: unreachable server, 500, non-JSON, failed transition, missing decision, dead server at receipt, agent start and end and shutdown, a `sentinel` command that does not exist, and a server that never answers.
+`test/infer.test.ts` covers the two state-guess tables above, including the order rules are tried in. A few cases are pinned as they are, not as anyone wants them ([open questions](open-questions.md#9-state-guesses-that-are-probably-wrong)). `test/extension.test.ts`, `test/autostart.test.ts`, `test/startfail.test.ts` and `test/timeout.test.ts` load the extension into a fake pi with a fake `fetch` and check gating, the order of transition and gate, and every fail-open path: unreachable server, 500, non-JSON, failed transition, missing decision, dead server at receipt, agent start and end and shutdown, a `sentinel` command that does not exist, one whose `start` refuses, and a server that never answers.
 
 Before 2026-12-13 those last two were not fail-open: a missing command crashed with an unhandled `spawn ... ENOENT`, and a hung server held every tool call forever.
