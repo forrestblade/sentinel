@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import click
@@ -294,6 +295,31 @@ def _read_pid(pid_path: Path) -> int | None:
     return None
 
 
+def _pid_file_holds(pid_path: Path, pid: int) -> bool:
+    try:
+        return _read_pid(pid_path) == pid
+    except OSError:
+        return False
+
+
+# How long `stop` waits for the server to exit after SIGTERM, as in the Rust
+# CLI: the Rust server's grace for requests in flight, and some time to spare.
+STOP_WAIT = 10.0
+
+
+def _wait_until_gone(pid: int, pid_path: Path) -> bool:
+    """Wait until the server has removed its PID file or the PID is gone, as
+    long as STOP_WAIT. False if it is still running then."""
+    deadline = time.monotonic() + STOP_WAIT
+    while True:
+        # The file first: the server removes it as it exits.
+        if not _pid_file_holds(pid_path, pid) or not _is_process_running(pid):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
 def _load_keys(key_dir: Path):
     try:
         private_key = load_private_key(key_dir / "sentinel.key")
@@ -516,17 +542,24 @@ def stop(ctx: click.Context) -> None:
                    f"like a Sentinel server. Left it and the PID file alone; delete {pid_path} "
                    "if no Sentinel server is running.")
         return
-    try:
-        if check == SENTINEL:
+    stopped = False
+    if check == SENTINEL:
+        try:
             _terminate_process(pid)
-            click.echo(f"Sentinel stopped (PID {pid}).")
-        else:
-            click.echo("Sentinel was not running (stale PID file).")
-    except (ProcessLookupError, PermissionError, subprocess.CalledProcessError):
-        click.echo("Sentinel was not running (stale PID file).")
-    finally:
-        # The server removes its own file on SIGTERM, perhaps right now.
+            stopped = True
+        except (ProcessLookupError, PermissionError, subprocess.CalledProcessError):
+            pass
+    if stopped and not _wait_until_gone(pid, pid_path):
+        raise _UserError(f"Sentinel (PID {pid}) is still running {STOP_WAIT:g} s after SIGTERM; "
+                         "left the PID file. Run stop again to signal it once more.")
+    # The server removes its own file on SIGTERM, perhaps right now; a start
+    # since then may have written its own.
+    if _pid_file_holds(pid_path, pid):
         pid_path.unlink(missing_ok=True)
+    if stopped:
+        click.echo(f"Sentinel stopped (PID {pid}).")
+    else:
+        click.echo("Sentinel was not running (stale PID file).")
 
 
 @cli.command()

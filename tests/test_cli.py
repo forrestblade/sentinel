@@ -367,8 +367,13 @@ def test_stop_signals_a_python_server_whose_paths_hold_spaces(tmp_path, posing_a
     """The console script runs as `python3 .../bin/sentinel start`, and its
     paths may hold spaces (`Application Support`)."""
     signals = []
-    monkeypatch.setattr("sentinel.cli._terminate_process", signals.append)
     config, data = _initialised(tmp_path)
+
+    def terminate(pid):
+        signals.append(pid)
+        (data / "sentinel.pid").unlink()  # as the server does on SIGTERM
+
+    monkeypatch.setattr("sentinel.cli._terminate_process", terminate)
     bin_dir = tmp_path / "my venv" / "bin"
     bin_dir.mkdir(parents=True)
     (bin_dir / "sentinel").write_text(LOOP + "\n")
@@ -455,8 +460,12 @@ def test_server_removes_only_its_own_pid_file(tmp_path, monkeypatch):
 
 
 @posix_only
-def test_a_process_run_as_sentinel_start_counts_as_the_server(tmp_path, fake_server):
+def test_a_process_run_as_sentinel_start_counts_as_the_server(tmp_path, posing_as):
     config, data = _initialised(tmp_path)
+    # It removes its PID file on SIGTERM, as a server does: under pytest the
+    # shell stays a zombie that answers kill(pid, 0) until it is reaped.
+    fake_server = posing_as("sentinel", "-c", f"trap 'rm -f {data}/sentinel.pid; exit' TERM; {LOOP}",
+                            "--config", "x.yaml", "start")
     pid = fake_server.pid
     (data / "sentinel.pid").write_text(f"{pid}\n")
     status = _run("--config", str(config), "status")
@@ -688,6 +697,39 @@ def test_a_command_line_it_cannot_read_is_left_alone(tmp_path, monkeypatch):
     assert stop.output == _left_alone(4242, program, pid_path)
     assert signals == []
     assert pid_path.exists()
+
+
+@posix_only
+def test_stop_returns_once_the_server_has_exited(tmp_path, posing_as):
+    """stop says "stopped", and the PID file is gone, only once the server has
+    exited: a server waiting for its clients after SIGTERM still runs. This
+    one takes about a second, then removes its PID file and exits."""
+    config, data = _initialised(tmp_path)
+    pid_path = data / "sentinel.pid"
+    server = posing_as("sentinel", "-c", f"trap 'sleep 1; rm -f {pid_path}; exit' TERM; {LOOP}",
+                       "--config", "x.yaml", "start")
+    pid_path.write_text(f"{server.pid}\n")
+    result = _run("--config", str(config), "stop")
+    assert result.exit_code == 0, result.output
+    assert result.output == f"Sentinel stopped (PID {server.pid}).\n"
+    assert _child_ended(server.pid, timeout=0.5), "stop said stopped while the server still ran"
+    assert not pid_path.exists()
+
+
+@posix_only
+def test_stop_keeps_the_pid_file_of_a_server_that_does_not_exit(tmp_path, posing_as):
+    """A server that outlives the wait after SIGTERM is reported as still
+    running, and its PID file is kept, not removed under it."""
+    config, data = _initialised(tmp_path)
+    pid_path = data / "sentinel.pid"
+    server = posing_as("sentinel", "-c", f"trap '' TERM; {LOOP}", "--config", "x.yaml", "start")
+    pid_path.write_text(f"{server.pid}\n")
+    result = _run("--config", str(config), "stop")
+    _assert_message(result, f"Sentinel (PID {server.pid}) is still running 10 s after SIGTERM; "
+                            "left the PID file. Run stop again to signal it once more.")
+    assert "stopped" not in result.output
+    assert server.poll() is None
+    assert pid_path.read_text() == f"{server.pid}\n"
 
 
 def test_stop_reports_a_server_gone_before_the_sigterm_as_stale(tmp_path, monkeypatch):
