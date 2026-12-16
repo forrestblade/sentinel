@@ -356,12 +356,7 @@ fn stop(config_path: PathBuf) -> Result<(), String> {
     // The server removes its own file on SIGTERM, perhaps right now; a start
     // since then may have written its own.
     if read_pid(&pid_path) == Some(pid) {
-        match fs::remove_file(&pid_path) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                return Err(error.to_string());
-            }
-            _ => {}
-        }
+        remove_unless_gone(&pid_path).map_err(|error| error.to_string())?;
     }
     if stopped {
         println!("Sentinel stopped (PID {pid}).");
@@ -369,6 +364,15 @@ fn stop(config_path: PathBuf) -> Result<(), String> {
         println!("Sentinel was not running (stale PID file).");
     }
     Ok(())
+}
+
+/// Removes a file that may already be gone: the server removes its own PID
+/// file as it exits, which can happen between `stop`'s read and this call.
+fn remove_unless_gone(path: &std::path::Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 /// How long `stop` waits for the server to exit after SIGTERM: the server's
@@ -1029,6 +1033,24 @@ fn default_config_dir() -> PathBuf {
 mod tests {
     use super::*;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    /// stop's race: the server removed its PID file between stop's read and
+    /// its removal. That is success; other errors are not.
+    #[test]
+    fn remove_unless_gone_accepts_a_file_already_gone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("sentinel.pid");
+        remove_unless_gone(&path).unwrap();
+
+        fs::write(&path, "42\n").unwrap();
+        remove_unless_gone(&path).unwrap();
+        assert!(!path.exists());
+
+        // A directory cannot be removed as a file: that error comes back.
+        let error = remove_unless_gone(dir.path()).unwrap_err();
+        assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(dir.path().exists());
+    }
 
     fn args(line: &[&str]) -> Vec<String> {
         line.iter().map(|arg| arg.to_string()).collect()
