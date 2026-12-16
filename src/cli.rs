@@ -923,6 +923,26 @@ mod tests {
         assert_eq!(exited, None, "the check signalled the process");
     }
 
+    /// A live PID whose command line cannot be read (here a zombie: it
+    /// answers `kill -0`, but its arguments are gone) may be a server, so
+    /// it is not taken for a stale PID.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_command_line_is_not_gone() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        // Not waited for, so it stays a zombie once it has exited.
+        for _ in 0..100 {
+            if process_args(pid).is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let check = server_check(pid);
+        let _ = child.wait();
+        assert!(matches!(check, ServerCheck::Other(None)));
+    }
+
     /// The arguments of a live process come back whole, spaces and all;
     /// macOS's `ps` joins them with spaces.
     #[cfg(unix)]
