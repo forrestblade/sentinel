@@ -520,3 +520,44 @@ def test_stop_and_status_without_a_pid_file(tmp_path, no_signals):
     assert status.exit_code == 0, status.output
     assert status.output.startswith("Server: not running\n"), status.output
     assert no_signals == []
+
+
+def test_pid_file_that_is_not_utf8_is_invalid(tmp_path, no_signals):
+    config, data = _initialised(tmp_path)
+    pid_path = data / "sentinel.pid"
+    pid_path.write_bytes(b"\xff\xfe\n")
+    status = _run("--config", str(config), "status")
+    assert "Server: not running (invalid PID file)" in status.output, status.output
+    _assert_message(_run("--config", str(config), "stop"),
+                    'Invalid PID in PID file: "\ufffd\ufffd" (removed the file)')
+    assert not pid_path.exists()
+    assert no_signals == []
+
+
+def test_the_largest_pid_is_checked_not_refused(tmp_path, no_signals):
+    """2147483647 is the largest pid_t, so it is a PID to check (here gone),
+    not an invalid PID file. Rust: stop_passes_the_largest_pid_to_kill (tests/cli.rs)."""
+    config, data = _initialised(tmp_path)
+    (data / "sentinel.pid").write_text("2147483647\n")
+    result = _run("--config", str(config), "stop")
+    assert result.exit_code == 0, result.output
+    assert result.output == "Sentinel was not running (stale PID file).\n"
+    assert no_signals == [2147483647]
+
+
+def test_a_command_line_it_cannot_read_is_left_alone(tmp_path, monkeypatch):
+    signals = []
+    monkeypatch.setattr("sentinel.cli._is_process_running", lambda pid: True)
+    monkeypatch.setattr("sentinel.cli._process_args", lambda pid: None)
+    monkeypatch.setattr("sentinel.cli._terminate_process", signals.append)
+    config, data = _initialised(tmp_path)
+    pid_path = data / "sentinel.pid"
+    pid_path.write_text("4242\n")
+    program = "a program whose command line could not be read"
+    status = _run("--config", str(config), "status")
+    assert (f"Server: unknown (PID 4242 is {program}, which does not look like a Sentinel "
+            "server)") in status.output, status.output
+    stop = _run("--config", str(config), "stop")
+    assert stop.output == _left_alone(4242, program, pid_path)
+    assert signals == []
+    assert pid_path.exists()
