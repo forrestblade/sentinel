@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { closeSync, openSync, readFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -76,10 +77,12 @@ function startSentinel(): StartAttempt {
   // start's stderr goes to a file, not a pipe: a pipe closes with pi, and the
   // server must not die writing to it later. Read if start exits, removed when
   // the attempt is done; a running server keeps its handle to the unlinked file.
-  const logPath = join(tmpdir(), `pi-sentinel-start-${process.pid}-${Date.now()}.log`);
+  // A name no one can guess, opened only if it does not exist yet, so a link
+  // another user planted there is never followed.
+  const logPath = join(tmpdir(), `pi-sentinel-start-${process.pid}-${randomUUID()}.log`);
   let log: number | "ignore" = "ignore";
   try {
-    log = openSync(logPath, "w", 0o600);
+    log = openSync(logPath, "wx", 0o600);
   } catch {
     // No log: start's error is then reported by its exit code alone.
   }
