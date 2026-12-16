@@ -1236,6 +1236,67 @@ fn stop_terminates_running_server() {
     assert!(!pid_path.exists());
 }
 
+/// Minimal Linux images (Debian slim, for one) have no `kill` program: it
+/// comes with procps. `status` still sees a live server there.
+#[cfg(unix)]
+#[test]
+fn status_sees_a_live_server_without_a_kill_program() {
+    let dir = TempDir::new().unwrap();
+    let empty_path = dir.path().join("empty-bin");
+    fs::create_dir_all(&empty_path).unwrap();
+    let config_path = write_config(&dir);
+    let config = load_config(&config_path).unwrap();
+    let data_dir = std::path::PathBuf::from(&config.server.data_dir);
+    fs::create_dir_all(&data_dir).unwrap();
+    let server = Bystander::fake_server();
+    let pid = server.pid();
+    fs::write(data_dir.join("sentinel.pid"), &pid).unwrap();
+
+    bin()
+        .env("PATH", &empty_path)
+        .args(["--config", config_path.to_str().unwrap(), "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "Server: running (PID {pid})"
+        )));
+}
+
+/// As above, for `stop`: with no `kill` program it still stops the server.
+#[cfg(unix)]
+#[test]
+fn stop_terminates_a_server_without_a_kill_program() {
+    let dir = TempDir::new().unwrap();
+    let empty_path = dir.path().join("empty-bin");
+    fs::create_dir_all(&empty_path).unwrap();
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = std_listener.local_addr().unwrap().port();
+    drop(std_listener);
+    let config_path = write_config_with_port(&dir, port);
+    let config = load_config(&config_path).unwrap();
+    let data_dir = std::path::PathBuf::from(&config.server.data_dir);
+    fs::create_dir_all(&data_dir).unwrap();
+    generate_keypair(&data_dir.join("keys")).unwrap();
+    let mut server = Server::start(&config_path);
+    let pid_path = data_dir.join("sentinel.pid");
+    wait_until(|| pid_path.exists() && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+
+    let stop = bin()
+        .env("PATH", &empty_path)
+        .args(["--config", config_path.to_str().unwrap(), "stop"])
+        .output()
+        .unwrap();
+
+    let exited = wait_until(|| server.exited());
+    assert!(stop.status.success(), "{stop:?}");
+    assert!(
+        String::from_utf8_lossy(&stop.stdout).contains("Sentinel stopped"),
+        "{stop:?}"
+    );
+    assert!(exited, "server process still running after `sentinel stop`");
+    assert!(!pid_path.exists());
+}
+
 /// A server killed with SIGTERM or SIGINT (kill, Ctrl+C, logout) removes
 /// its own PID file, so the next start does not find a dead one.
 #[cfg(unix)]

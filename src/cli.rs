@@ -719,8 +719,33 @@ fn is_process_running(pid: i32) -> bool {
             String::from_utf8_lossy(&output.stdout).contains(pid.as_str())
         }
         Ok(output) => output.status.success(),
+        #[cfg(unix)]
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            signal_without_program(&pid, 0)
+        }
         Err(_) => false,
     }
+}
+
+/// kill(2) itself, for a system with no `kill` program: it comes with
+/// procps, which minimal Linux images (Debian slim, for one) leave out. The
+/// program stays first so tests can put a fake one on PATH. Signal 0 only
+/// asks whether the process exists; EPERM means it does, as `kill -0` says.
+#[cfg(unix)]
+fn signal_without_program(pid: &str, signal: std::ffi::c_int) -> bool {
+    const EPERM: i32 = 1;
+    unsafe extern "C" {
+        fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    // 0 or a negative PID would signal a whole process group or every process.
+    let Some(pid) = pid.parse::<std::ffi::c_int>().ok().filter(|pid| *pid > 0) else {
+        return false;
+    };
+    // SAFETY: kill takes two integers and touches none of our memory.
+    if unsafe { kill(pid, signal) } == 0 {
+        return true;
+    }
+    signal == 0 && std::io::Error::last_os_error().raw_os_error() == Some(EPERM)
 }
 
 fn terminate_process(pid: i32) -> Result<(), String> {
@@ -737,8 +762,17 @@ fn terminate_process(pid: i32) -> Result<(), String> {
     let status = command
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|error| error.to_string())?;
+        .status();
+    #[cfg(unix)]
+    if matches!(&status, Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
+        const SIGTERM: std::ffi::c_int = 15;
+        return if signal_without_program(&pid, SIGTERM) {
+            Ok(())
+        } else {
+            Err(format!("Could not terminate PID {pid}"))
+        };
+    }
+    let status = status.map_err(|error| error.to_string())?;
     if status.success() {
         Ok(())
     } else {
@@ -1033,6 +1067,20 @@ fn default_config_dir() -> PathBuf {
 mod tests {
     use super::*;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    /// Signal 0 through kill(2): this process and PID 1 exist (for a user
+    /// other than root, PID 1 answers EPERM), a PID past the limit does not,
+    /// and 0 and negative PIDs are refused before kill(2) sees them.
+    #[cfg(unix)]
+    #[test]
+    fn signal_without_program_tells_live_pids_from_gone_ones() {
+        assert!(signal_without_program(&std::process::id().to_string(), 0));
+        assert!(signal_without_program("1", 0));
+        assert!(!signal_without_program("2147483647", 0));
+        assert!(!signal_without_program("0", 0));
+        assert!(!signal_without_program("-1", 0));
+        assert!(!signal_without_program("x", 0));
+    }
 
     /// stop's race: the server removed its PID file between stop's read and
     /// its removal. That is success; other errors are not.
