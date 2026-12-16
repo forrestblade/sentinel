@@ -2,7 +2,10 @@
 Rust CLI, not a Python traceback."""
 
 import os
+import re
+import signal
 import sys
+import time
 
 import pytest
 from click.testing import CliRunner
@@ -544,6 +547,8 @@ def test_daemon_start_returns_once_the_server_answers(tmp_path):
     port = _free_port()
     config, data = _initialised_on(tmp_path, port)
     result = _run("--config", str(config), "start", "--daemon")
+    started = re.search(r"\(PID (\d+)\)", result.output)
+    pid = int(started.group(1)) if started else None
     try:
         assert result.exit_code == 0, result.output
         assert "Sentinel started in background (PID " in result.output
@@ -554,8 +559,29 @@ def test_daemon_start_returns_once_the_server_answers(tmp_path):
         with opener.open(f"http://127.0.0.1:{port}/health", timeout=2) as response:
             assert response.status == 200
     finally:
-        assert _run("--config", str(config), "stop").exit_code == 0
+        # Stop, then make sure the server is gone even if stop did not end it.
+        stop = _run("--config", str(config), "stop")
+        survived = pid is not None and not _child_ended(pid, timeout=10)
+        if survived:
+            os.kill(pid, signal.SIGKILL)
+            _child_ended(pid, timeout=10)
+    assert stop.exit_code == 0, stop.output
+    assert not survived, f"the server (PID {pid}) was still running after stop"
     assert not (data / "sentinel.pid").exists()
+
+
+def _child_ended(pid, timeout):
+    """Whether our child `pid` has exited, reaping it, within `timeout` s."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            if os.waitpid(pid, os.WNOHANG)[0] == pid:
+                return True
+        except ChildProcessError:  # already reaped
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
 
 
 def test_daemon_start_refuses_a_port_where_a_server_answers(tmp_path):
