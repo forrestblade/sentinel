@@ -24,12 +24,12 @@ SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 
 
 def load_scenarios() -> list[dict]:
-    return json.loads((PARITY_DIR / "scenarios.json").read_text())["scenarios"]
+    return json.loads((PARITY_DIR / "scenarios.json").read_text(encoding="utf-8"))["scenarios"]
 
 
 def write_config(tmp_path: Path, port: int | None = None) -> tuple[Path, Path]:
     """Write the shared config with a fresh data dir. Returns (config_path, data_dir)."""
-    raw = yaml.safe_load((PARITY_DIR / "sentinel.yaml").read_text())
+    raw = yaml.safe_load((PARITY_DIR / "sentinel.yaml").read_text(encoding="utf-8"))
     data_dir = tmp_path / "data"
     raw["server"]["data_dir"] = str(data_dir)
     if port is not None:
@@ -63,7 +63,8 @@ def check_response(step: dict, status: int, body: dict, where: str) -> None:
 def read_chain(path: Path) -> list[dict]:
     if not path.exists():
         return []
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    text = path.read_text(encoding="utf-8")
+    return [json.loads(line) for line in text.splitlines() if line.strip()]
 
 
 def session_chain_paths(data_dir: Path) -> dict[str, Path]:
@@ -71,7 +72,7 @@ def session_chain_paths(data_dir: Path) -> dict[str, Path]:
     index = data_dir / "sessions.jsonl"
     paths: dict[str, Path] = {}
     if index.exists():
-        for line in index.read_text().splitlines():
+        for line in index.read_text(encoding="utf-8").splitlines():
             if line.strip():
                 entry = json.loads(line)
                 paths[entry["key"]] = Path(entry["path"])
@@ -144,7 +145,7 @@ def tamper(lines: list[str], kind: str) -> list[str]:
 
 
 def chain_lines(path: Path) -> list[str]:
-    return [line for line in path.read_text().splitlines() if line.strip()]
+    return [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
 # --- Real server processes ---------------------------------------------------
@@ -244,7 +245,7 @@ def verify_chain_with(cli: list[str], chain_path: Path, key_dir: Path,
     shutil.copyfile(chain_path, data_dir / "receipts.jsonl")
     config_path = work_dir / "sentinel.yaml"
     config_path.write_text(
-        (PARITY_DIR / "sentinel.yaml").read_text().replace(
+        (PARITY_DIR / "sentinel.yaml").read_text(encoding="utf-8").replace(
             "  port: 9800\n", f"  port: 9800\n  data_dir: {json.dumps(str(data_dir))}\n"
         )
     )

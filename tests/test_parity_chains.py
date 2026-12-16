@@ -56,7 +56,7 @@ def test_tampered_chain_is_broken(tmp_path, name, kind):
     assert message.startswith("Seq "), message
 
 
-HASH_CASES = json.loads((PARITY_DIR / "hashes.json").read_text())["cases"]
+HASH_CASES = json.loads((PARITY_DIR / "hashes.json").read_text(encoding="utf-8"))["cases"]
 
 
 @pytest.mark.parametrize("case", HASH_CASES, ids=[c["input"] for c in HASH_CASES])
