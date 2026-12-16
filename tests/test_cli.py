@@ -301,13 +301,15 @@ def test_started_after_written_compares_with_the_pid_file_mtime(tmp_path):
 
 
 def test_linux_start_time_reads_field_22_after_the_name():
-    """As the Rust test: the command name may hold spaces and a ')'."""
+    """As the Rust test: the command name may hold spaces and a ')'. The
+    tolerance is absolute: approx's default (relative 1e-6) is about 1700 s
+    here and let field 23 pass."""
     from sentinel.cli import _linux_start_time
 
     stat = ("4242 (a) b (c) S 1 4242 4242 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 12345 1000 50 "
             "18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 3 0 0")
     proc_stat = "cpu  1 2 3\nbtime 1700000000\nprocesses 9\n"
-    assert _linux_start_time(stat, proc_stat, 100) == pytest.approx(1_700_000_123.45)
+    assert _linux_start_time(stat, proc_stat, 100) == pytest.approx(1_700_000_123.45, abs=1e-3)
     assert _linux_start_time(stat, proc_stat, 0) is None
     assert _linux_start_time(stat, "cpu 1 2 3\n", 100) is None
     assert _linux_start_time("4242 (a b c", proc_stat, 100) is None
