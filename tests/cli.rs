@@ -908,6 +908,56 @@ fn stop_terminates_running_server() {
     assert!(!pid_path.exists());
 }
 
+/// A server killed with SIGTERM or SIGINT (kill, Ctrl+C, logout) removes
+/// its own PID file, so the next start does not find a dead one.
+#[cfg(unix)]
+#[test]
+fn server_removes_its_pid_file_on_sigterm_and_sigint() {
+    for signal in ["-TERM", "-INT"] {
+        let dir = TempDir::new().unwrap();
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = std_listener.local_addr().unwrap().port();
+        drop(std_listener);
+        let config_path = write_config_with_port(&dir, port);
+        let config = load_config(&config_path).unwrap();
+        let data_dir = std::path::PathBuf::from(&config.server.data_dir);
+        fs::create_dir_all(&data_dir).unwrap();
+        generate_keypair(&data_dir.join("keys")).unwrap();
+
+        let exe = assert_cmd::cargo::cargo_bin("sentinel");
+        let mut child = std::process::Command::new(exe)
+            .args(["--config", config_path.to_str().unwrap(), "start"])
+            .spawn()
+            .unwrap();
+        let pid_path = data_dir.join("sentinel.pid");
+        wait_until(|| {
+            pid_path.exists() && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+        });
+        // Clients the shutdown must not wait for: an idle keep-alive
+        // connection, as pi's fetch keeps one, and one that never sends.
+        let mut idle = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        idle.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
+        idle.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut first = [0u8; 12];
+        idle.read_exact(&mut first).unwrap();
+        let _silent = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+
+        std::process::Command::new("kill")
+            .args([signal, &child.id().to_string()])
+            .status()
+            .unwrap();
+        let exited = wait_until(|| child.try_wait().unwrap().is_some());
+        if !exited {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(exited, "server still running after kill {signal}");
+        assert!(!pid_path.exists(), "PID file left after kill {signal}");
+    }
+}
+
 #[test]
 fn transition_posts_to_running_server() {
     let dir = TempDir::new().unwrap();

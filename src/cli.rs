@@ -223,9 +223,39 @@ fn serve(config: crate::config::SentinelConfig, host: &str, port: u16) -> Result
             .await
             .map_err(|error| error.to_string())?;
         axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal())
             .await
             .map_err(|error| error.to_string())
     })
+}
+
+/// Resolves on SIGTERM (kill, logout) or SIGINT (Ctrl+C), so the server
+/// stops serving and `start` removes its PID file instead of dying with it
+/// in place. If a handler cannot be installed, that signal keeps its default
+/// action and kills the process as before.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let wait = |kind: SignalKind| async move {
+            match signal(kind) {
+                Ok(mut stream) => {
+                    stream.recv().await;
+                }
+                Err(_) => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            () = wait(SignalKind::terminate()) => {}
+            () = wait(SignalKind::interrupt()) => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 /// Removes the PID file if it still holds this process's PID; another start
@@ -273,8 +303,12 @@ fn stop(config_path: PathBuf) -> Result<(), String> {
         ServerCheck::Sentinel => terminate_process(pid).is_ok(),
         ServerCheck::Gone => false,
     };
-    if pid_path.exists() {
-        fs::remove_file(&pid_path).map_err(|error| error.to_string())?;
+    // The server removes its own file on SIGTERM, perhaps right now.
+    match fs::remove_file(&pid_path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(error.to_string());
+        }
+        _ => {}
     }
     if stopped {
         println!("Sentinel stopped (PID {pid}).");
