@@ -23,12 +23,23 @@ def _is_process_running(pid: int) -> bool:
     """Return True if pid appears to be alive on POSIX or Windows."""
     if os.name == "nt":
         import ctypes
-        kernel32 = ctypes.windll.kernel32
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
         handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-        if handle:
+        if not handle:
+            return False
+        # The process object outlives the process while anyone holds a handle
+        # to it (its parent's Popen, say), so OpenProcess alone also finds a
+        # process that has exited.
+        try:
+            code = wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return True
+            return code.value == 259  # STILL_ACTIVE
+        finally:
             kernel32.CloseHandle(handle)
-            return True
-        return False
     try:
         os.kill(pid, 0)
         return True

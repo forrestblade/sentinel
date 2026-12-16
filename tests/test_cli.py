@@ -865,3 +865,45 @@ def test_is_process_running_sends_no_signal(bystander):
     assert _is_process_running(bystander.pid)
     time.sleep(0.2)
     assert bystander.poll() is None, "the check signalled the process"
+
+
+class _FakeKernel32:
+    """kernel32 as _is_process_running uses it on Windows: OpenProcess gives
+    a handle while the process object exists, which is also after it exited
+    while someone (a Popen, its parent) still holds a handle to it."""
+
+    def __init__(self, handle, exit_code):
+        self.closed = []
+
+        # Plain functions, not methods, so the code can set restype on them.
+        def open_process(access, inherit, pid):
+            return handle
+
+        def get_exit_code_process(handle, code):
+            code._obj.value = exit_code
+            return 1
+
+        self.OpenProcess = open_process
+        self.GetExitCodeProcess = get_exit_code_process
+        self.CloseHandle = self.closed.append
+
+
+@pytest.mark.parametrize("handle, exit_code, running", [
+    (0, None, False),       # no such process
+    (88, 259, True),        # STILL_ACTIVE
+    (88, 0, False),         # exited, a handle still open
+    (88, 1, False),
+])
+def test_windows_process_check_counts_an_exited_process_as_gone(monkeypatch, handle, exit_code,
+                                                               running):
+    import ctypes
+
+    from sentinel import cli as cli_module
+
+    kernel32 = _FakeKernel32(handle, exit_code)
+    monkeypatch.setattr(cli_module.os, "name", "nt")
+    monkeypatch.setattr(ctypes, "WinDLL", lambda name, **kwargs: kernel32, raising=False)
+    monkeypatch.setattr(ctypes, "windll", type("windll", (), {"kernel32": kernel32}),
+                        raising=False)
+    assert cli_module._is_process_running(4242) is running
+    assert kernel32.closed == ([handle] if handle else [])
