@@ -346,12 +346,22 @@ fn stop(config_path: PathBuf) -> Result<(), String> {
         ServerCheck::Sentinel => terminate_process(pid).is_ok(),
         ServerCheck::Gone => false,
     };
-    // The server removes its own file on SIGTERM, perhaps right now.
-    match fs::remove_file(&pid_path) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            return Err(error.to_string());
+    if stopped && !wait_until_gone(pid, &pid_path) {
+        return Err(format!(
+            "Sentinel (PID {pid}) is still running {} s after SIGTERM; left the PID file. \
+             Run stop again to signal it once more.",
+            STOP_WAIT.as_secs()
+        ));
+    }
+    // The server removes its own file on SIGTERM, perhaps right now; a start
+    // since then may have written its own.
+    if read_pid(&pid_path) == Some(pid) {
+        match fs::remove_file(&pid_path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error.to_string());
+            }
+            _ => {}
         }
-        _ => {}
     }
     if stopped {
         println!("Sentinel stopped (PID {pid}).");
@@ -359,6 +369,28 @@ fn stop(config_path: PathBuf) -> Result<(), String> {
         println!("Sentinel was not running (stale PID file).");
     }
     Ok(())
+}
+
+/// How long `stop` waits for the server to exit after SIGTERM: the server's
+/// own grace for requests in flight, and some time to spare.
+const STOP_WAIT: std::time::Duration =
+    SHUTDOWN_GRACE.saturating_add(std::time::Duration::from_secs(5));
+
+/// Waits until the server has removed its PID file or the PID is gone, as
+/// long as `STOP_WAIT`. False if it is still running then.
+fn wait_until_gone(pid: i32, pid_path: &std::path::Path) -> bool {
+    let deadline = std::time::Instant::now() + STOP_WAIT;
+    loop {
+        // The file first: the server removes it as it exits, and that needs
+        // no `kill -0`.
+        if read_pid(pid_path) != Some(pid) || !is_process_running(pid) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 /// The PID in the PID file, or None if it is not a positive integer.

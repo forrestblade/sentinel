@@ -50,6 +50,21 @@ fn path_with_fake_kill_exiting(
     (std::env::join_paths(paths).unwrap(), log)
 }
 
+/// As `path_with_fake_kill`, but the fake `kill` reports every process alive
+/// and on `-TERM` removes the PID file in `dir`'s data folder (the one
+/// `write_config` names), as a server does when it exits.
+#[cfg(unix)]
+fn path_with_fake_kill_like_a_server(dir: &TempDir) -> (std::ffi::OsString, std::path::PathBuf) {
+    let pid_path = dir.path().join("data").join("sentinel.pid");
+    path_with_fake_kill_exiting(
+        dir,
+        &format!(
+            "[ \"$1\" = -TERM ] && rm -f '{}'\nexit 0",
+            pid_path.display()
+        ),
+    )
+}
+
 /// A live process that is not Sentinel, as after a reboot hands the PID in
 /// a stale PID file to another program. Killed when dropped.
 #[cfg(unix)]
@@ -544,6 +559,64 @@ fn a_second_sigterm_ends_the_graceful_shutdown_at_once() {
     drop(half);
 }
 
+/// `stop` says "stopped", and the PID file is gone, only once the server
+/// has exited: a server waiting for a stuck client is still running.
+#[cfg(unix)]
+#[test]
+fn stop_returns_once_the_server_has_exited() {
+    let (mut server, pid_path, half, config_path, _dir) = server_with_a_half_sent_request();
+    let pid = server.0.id();
+    bin()
+        .args(["--config", config_path.to_str().unwrap(), "stop"])
+        .assert()
+        .success()
+        .stdout(format!("Sentinel stopped (PID {pid}).\n"));
+    let returned = std::time::Instant::now();
+    while !server.exited() && returned.elapsed() < std::time::Duration::from_secs(1) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        server.exited(),
+        "stop said stopped while the server still ran"
+    );
+    assert!(!pid_path.exists());
+    drop(half);
+}
+
+/// A server that outlives the wait after SIGTERM is reported as still
+/// running, and its PID file is kept, not removed under it.
+#[cfg(unix)]
+#[test]
+fn stop_keeps_the_pid_file_of_a_server_that_does_not_exit() {
+    let dir = TempDir::new().unwrap();
+    let config_path = write_config(&dir);
+    let config = load_config(&config_path).unwrap();
+    let data_dir = std::path::PathBuf::from(&config.server.data_dir);
+    fs::create_dir_all(&data_dir).unwrap();
+    let script = format!("trap '' TERM; {LOOP}");
+    let mut server =
+        Bystander::posing_as("sentinel", &["-c", &script, "--config", "x.yaml", "start"]);
+    let pid = server.pid();
+    let pid_path = data_dir.join("sentinel.pid");
+    fs::write(&pid_path, &pid).unwrap();
+
+    let output = bin()
+        .args(["--config", config_path.to_str().unwrap(), "stop"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        format!(
+            "Sentinel (PID {pid}) is still running 10 s after SIGTERM; left the PID file. \
+             Run stop again to signal it once more.\n"
+        )
+    );
+    assert!(server.alive());
+    assert_eq!(fs::read_to_string(&pid_path).unwrap(), pid);
+}
+
 #[test]
 fn stop_without_pid_reports_not_running() {
     let dir = TempDir::new().unwrap();
@@ -832,12 +905,13 @@ fn stop_leaves_another_program_with_the_pid_alone() {
 }
 
 /// `stop` with the PID file naming `pid`, run with a fake `kill` that reports
-/// every process alive and logs its calls, so nothing real is signalled.
+/// every process alive, logs its calls and removes the PID file on `-TERM`,
+/// so nothing real is signalled.
 /// Returns stop's output, the `kill` calls and whether the file is left.
 #[cfg(unix)]
 fn stop_with_pid(pid: &str) -> (String, String, bool, std::path::PathBuf) {
     let dir = TempDir::new().unwrap();
-    let (path, kill_log) = path_with_fake_kill_exiting(&dir, "exit 0");
+    let (path, kill_log) = path_with_fake_kill_like_a_server(&dir);
     let config_path = write_config(&dir);
     let config = load_config(&config_path).unwrap();
     let data_dir = std::path::PathBuf::from(&config.server.data_dir);
@@ -921,13 +995,14 @@ fn stop_signals_a_python_server_whose_paths_hold_spaces() {
 }
 
 /// A process run as `sentinel ... start` is taken for the server and gets
-/// SIGTERM, through a fake `kill` (that reports every process alive) so
-/// nothing real is signalled.
+/// SIGTERM, through a fake `kill` (that reports every process alive and
+/// removes the PID file on `-TERM`, as the server would) so nothing real is
+/// signalled.
 #[cfg(unix)]
 #[test]
 fn stop_signals_a_process_run_as_sentinel_start() {
     let dir = TempDir::new().unwrap();
-    let (path, kill_log) = path_with_fake_kill_exiting(&dir, "exit 0");
+    let (path, kill_log) = path_with_fake_kill_like_a_server(&dir);
     let config_path = write_config(&dir);
     let config = load_config(&config_path).unwrap();
     let data_dir = std::path::PathBuf::from(&config.server.data_dir);
