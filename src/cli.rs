@@ -849,6 +849,8 @@ mod tests {
             &["python3", "-c", "x", "-m", "sentinel.cli", "start"],
             &["python3", "x.py", "-m", "sentinel.cli", "start"],
             &["pythonista", "/v/sentinel", "start"],
+            &["python3", "-m", "http.server", "start"],
+            &["python3", "-X", "sentinel.cli", "start"],
             &["uv", "run", "sentinel", "start"],
         ] {
             assert!(!is_server_command(&args(line)), "{line:?}");
