@@ -870,17 +870,22 @@ fn stop_terminates_running_server() {
     let pid_path = data_dir.join("sentinel.pid");
     wait_until(|| pid_path.exists() && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
 
-    bin()
+    let stop = bin()
         .args(["--config", config_path.to_str().unwrap(), "stop"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("Sentinel stopped"));
+        .output()
+        .unwrap();
 
+    // Kill a server stop missed before any assert, or it outlives the test.
     let exited = wait_until(|| child.try_wait().unwrap().is_some());
     if !exited {
         let _ = child.kill();
         let _ = child.wait();
     }
+    assert!(stop.status.success(), "{stop:?}");
+    assert!(
+        String::from_utf8_lossy(&stop.stdout).contains("Sentinel stopped"),
+        "{stop:?}"
+    );
     assert!(exited, "server process still running after `sentinel stop`");
     assert!(!pid_path.exists());
 }
