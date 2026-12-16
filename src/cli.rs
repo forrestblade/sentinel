@@ -869,6 +869,14 @@ mod tests {
             bytes.extend_from_slice(b"/bin/sh\0\0sh\0");
             assert_eq!(parse_procargs2(&bytes), None, "argc {argc}");
         }
+        // The same edges as Python's test_procargs2_edges.
+        let one = |rest: &[u8]| [&1i32.to_ne_bytes()[..], rest].concat();
+        assert_eq!(parse_procargs2(&one(b"/bin/sh")), None);
+        assert_eq!(parse_procargs2(&one(b"/bin/sh\0\0\0")), None);
+        assert_eq!(parse_procargs2(&one(b"\0\0sh\0")), Some(args(&["sh"])));
+        let mut two = 2i32.to_ne_bytes().to_vec();
+        two.extend_from_slice(b"/bin/sh\0sh\0\xff\0");
+        assert_eq!(parse_procargs2(&two), Some(args(&["sh", "\u{fffd}"])));
     }
 
     /// A start on its way out removes the PID file only while it still

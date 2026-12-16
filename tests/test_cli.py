@@ -390,6 +390,8 @@ def test_server_commands(command):
                                      ["python3", "-c", "x", "-m", "sentinel.cli", "start"],
                                      ["python3", "x.py", "-m", "sentinel.cli", "start"],
                                      ["pythonista", "/v/sentinel", "start"],
+                                     ["python3", "-m", "http.server", "start"],
+                                     ["python3", "-X", "sentinel.cli", "start"],
                                      ["uv", "run", "sentinel", "start"]])
 def test_other_commands(command):
     from sentinel.cli import _is_server_command
@@ -626,3 +628,30 @@ def test_server_binds_the_configured_address(tmp_path, monkeypatch, given, expec
     config, _ = _initialised_on(tmp_path, 9812)
     server.run_server(config, *given)
     assert bound == [expected]
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ((0).to_bytes(4, sys.byteorder, signed=True) + b"/bin/sh\0\0sh\0", None),
+    ((-1).to_bytes(4, sys.byteorder, signed=True) + b"/bin/sh\0\0sh\0", None),
+    ((1).to_bytes(4, sys.byteorder) + b"/bin/sh", None),
+    ((1).to_bytes(4, sys.byteorder) + b"/bin/sh\0\0\0", None),
+    ((1).to_bytes(4, sys.byteorder) + b"\0\0sh\0", ["sh"]),
+    ((2).to_bytes(4, sys.byteorder) + b"/bin/sh\0sh\0\xff\0", ["sh", "\ufffd"]),
+])
+def test_procargs2_edges(raw, expected):
+    """No arguments, no end to the executable's path, no arguments after it,
+    an empty path, bytes that are not UTF-8. Rust: parse_procargs2."""
+    from sentinel.cli import _parse_procargs2
+    assert _parse_procargs2(raw) == expected
+
+
+@posix_only
+def test_is_process_running_sends_no_signal(bystander):
+    """os.kill(pid, 0) only asks; any other signal would hang up or end the
+    server that status asks about."""
+    import time
+
+    from sentinel.cli import _is_process_running
+    assert _is_process_running(bystander.pid)
+    time.sleep(0.2)
+    assert bystander.poll() is None, "the check signalled the process"
