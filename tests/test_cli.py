@@ -580,3 +580,32 @@ def test_stop_reports_a_server_gone_before_the_sigterm_as_stale(tmp_path, monkey
     assert result.exit_code == 0, result.output
     assert result.output == "Sentinel was not running (stale PID file).\n"
     assert not (data / "sentinel.pid").exists()
+
+
+def test_daemon_start_reports_a_server_that_does_not_answer(tmp_path, monkeypatch):
+    """A background server still running but silent after the wait is
+    reported as such (exit 0), not as one that exited. It runs in its own
+    session, so closing the terminal does not end it."""
+    from sentinel import cli as cli_module
+
+    spawned = []
+
+    class Silent:
+        pid = 4242
+        returncode = None
+
+        def __init__(self, args, **kwargs):
+            spawned.append(kwargs)
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(cli_module.subprocess, "Popen", Silent)
+    monkeypatch.setattr(cli_module, "_port_in_use", lambda host, port: False)
+    monkeypatch.setattr(cli_module, "_wait_for_daemon", lambda *args: False)
+    config, _ = _initialised_on(tmp_path, 9811)
+    result = _run("--config", str(config), "start", "--daemon")
+    assert result.exit_code == 0, result.output
+    assert result.output == ("Sentinel started in background (PID 4242) but is not answering "
+                             "on 127.0.0.1:9811 after 15 s.\n")
+    assert len(spawned) == 1 and spawned[0]["start_new_session"] is True
