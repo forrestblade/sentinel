@@ -7,8 +7,6 @@ cargo on PATH (the module builds target/debug/sentinel). Skipped otherwise.
 Every server started here is stopped before the test that started it returns.
 """
 
-import os
-
 import pytest
 
 from tests.parity_support import (
@@ -31,7 +29,7 @@ from tests.parity_support import (
 SCENARIOS = load_scenarios()
 IMPLS = ["python", "rust"]
 TAMPER_SOURCE = "planning_denies_writes"
-STARTED_PIDS: list[int] = []
+STARTED: list = []  # the Popen of every server started here
 
 
 @pytest.fixture(scope="module")
@@ -56,7 +54,7 @@ def runs(clis, tmp_path_factory):
                 init = run_cli(clis[impl], config_path, "init", "--data-dir", str(data_dir))
                 assert init.returncode == 0, init.stdout + init.stderr
                 with running_server(clis[impl], config_path, port) as proc:
-                    STARTED_PIDS.append(proc.pid)
+                    STARTED.append(proc)
                     for i, step in enumerate(scenario["steps"]):
                         where = f"{impl} {scenario['name']} step {i} {step['method']} {step['path']}"
                         status, body = http(
@@ -119,13 +117,13 @@ def test_server_takes_over_the_other_ones_data_dir(clis, tmp_path, first, second
     assert run_cli(clis[first], config_path, "init", "--data-dir", str(data_dir)).returncode == 0
 
     with running_server(clis[first], config_path, port) as proc:
-        STARTED_PIDS.append(proc.pid)
+        STARTED.append(proc)
         assert http(port, "POST", "/transition", {"to_state": "developing"})[0] == 200
         assert http(port, "POST", "/gate", {"tool_name": "edit", "tool_input": {"path": "a"}})[0] == 200
         assert http(port, "POST", "/gate", {"tool_name": "bash", "tool_input": {"command": "npm test"}})[1]["state"] == "testing"
 
     with running_server(clis[second], config_path, port) as proc:
-        STARTED_PIDS.append(proc.pid)
+        STARTED.append(proc)
         status, state = http(port, "GET", "/state")
         assert (status, state["current"], state["transition_count"]) == (200, "testing", 2)
         status, body = http(port, "POST", "/gate", {"tool_name": "write", "tool_input": {}})
@@ -141,7 +139,8 @@ def test_server_takes_over_the_other_ones_data_dir(clis, tmp_path, first, second
 
 def test_no_server_left_running(runs):
     """Runs last: every server process this module started has exited."""
-    assert len(STARTED_PIDS) >= len(IMPLS) * len(SCENARIOS)
-    for pid in STARTED_PIDS:
-        with pytest.raises(ProcessLookupError):
-            os.kill(pid, 0)
+    assert len(STARTED) >= len(IMPLS) * len(SCENARIOS)
+    # poll(), not os.kill(pid, 0): the PID of a reaped server may belong to
+    # another process by now, and on Windows os.kill(pid, 0) ends the process.
+    for proc in STARTED:
+        assert proc.poll() is not None, f"server {proc.pid} still running"
