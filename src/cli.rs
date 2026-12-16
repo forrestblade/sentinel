@@ -892,6 +892,25 @@ mod tests {
         fs::remove_dir(&dir).unwrap();
     }
 
+    /// The check only asks whether the process exists: `kill -0` sends no
+    /// signal. Any other signal number would stop or kill the server
+    /// `status` asks about.
+    #[cfg(unix)]
+    #[test]
+    fn is_process_running_sends_no_signal() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let running = is_process_running(i32::try_from(child.id()).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let exited = child.try_wait().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(running);
+        assert_eq!(exited, None, "the check signalled the process");
+    }
+
     /// The arguments of a live process come back whole, spaces and all;
     /// macOS's `ps` joins them with spaces.
     #[cfg(unix)]
