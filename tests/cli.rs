@@ -603,6 +603,93 @@ fn start_without_keys_removes_its_pid_file() {
     assert!(!data_dir.join("sentinel.pid").exists());
 }
 
+/// Sets the PID file's mtime `secs` seconds into the past.
+#[cfg(unix)]
+fn written_ago(pid_path: &std::path::Path, secs: u64) {
+    fs::File::options()
+        .write(true)
+        .open(pid_path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(secs))
+        .unwrap();
+}
+
+/// A PID file older than the process now holding its PID was not written
+/// by that process: the server writes its file after it starts. After a
+/// reboot or a kill that left the file, start, stop and status treat it as
+/// stale instead of refusing; the other program is not signalled.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_pid_file_older_than_its_process_is_stale() {
+    let dir = TempDir::new().unwrap();
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let config_path = write_config_with_port(&dir, port);
+    let config = load_config(&config_path).unwrap();
+    let data_dir = std::path::PathBuf::from(&config.server.data_dir);
+    fs::create_dir_all(&data_dir).unwrap();
+    generate_keypair(&data_dir.join("keys")).unwrap();
+    let pid_path = data_dir.join("sentinel.pid");
+    let mut bystander = Bystander::sleep();
+    let pid = bystander.pid();
+    let config = config_path.to_str().unwrap();
+
+    fs::write(&pid_path, &pid).unwrap();
+    written_ago(&pid_path, 3600);
+    bin()
+        .args(["--config", config, "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Server: not running (stale PID)"));
+
+    // The port is taken, so start gets past the PID check, fails at the bind
+    // and removes the file it wrote.
+    bin()
+        .args(["--config", config, "start"])
+        .timeout(std::time::Duration::from_secs(10))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("already running").not());
+    assert!(!pid_path.exists());
+
+    fs::write(&pid_path, &pid).unwrap();
+    written_ago(&pid_path, 3600);
+    bin()
+        .args(["--config", config, "stop"])
+        .assert()
+        .success()
+        .stdout("Sentinel was not running (stale PID file).\n");
+    assert!(!pid_path.exists());
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(bystander.alive(), "another program was signalled");
+}
+
+/// File times can be a second or two coarse, so a process that started
+/// only a moment after the file was written still counts as a program that
+/// may be a renamed server: stop leaves it and the file alone.
+#[cfg(unix)]
+#[test]
+fn a_pid_file_written_just_before_its_process_is_left_alone() {
+    let dir = TempDir::new().unwrap();
+    let config_path = write_config(&dir);
+    let config = load_config(&config_path).unwrap();
+    let data_dir = std::path::PathBuf::from(&config.server.data_dir);
+    fs::create_dir_all(&data_dir).unwrap();
+    let pid_path = data_dir.join("sentinel.pid");
+    let mut bystander = Bystander::sleep();
+    let pid = bystander.pid();
+    fs::write(&pid_path, &pid).unwrap();
+    written_ago(&pid_path, 1);
+
+    bin()
+        .args(["--config", config_path.to_str().unwrap(), "stop"])
+        .assert()
+        .success()
+        .stdout(left_alone(&pid, "\"sleep\"", &pid_path));
+    assert!(bystander.alive());
+    assert!(pid_path.exists());
+}
+
 /// `stop` signals only a Sentinel server. A PID that now belongs to another
 /// program (after a reboot, say) is left alone. So is the PID file: from the
 /// command line alone, another program and a renamed server look the same.

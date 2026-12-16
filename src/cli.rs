@@ -192,7 +192,7 @@ fn start(config_path: PathBuf, host: Option<String>, port: Option<u16>) -> Resul
     fs::create_dir_all(&data_dir).map_err(|error| error.to_string())?;
     let pid_path = data_dir.join("sentinel.pid");
     if let Some(pid) = read_pid(&pid_path) {
-        match server_check(pid) {
+        match server_check(pid, &pid_path) {
             ServerCheck::Sentinel => return Err(format!("Sentinel already running (PID {pid})")),
             // It may be a server whose binary has another name: touch nothing.
             ServerCheck::Other(program) => {
@@ -288,7 +288,7 @@ fn stop(config_path: PathBuf) -> Result<(), String> {
             "Invalid PID in PID file: \"{text}\" (removed the file)"
         ));
     };
-    let stopped = match server_check(pid) {
+    let stopped = match server_check(pid, &pid_path) {
         // It may be a server whose binary has another name: touch nothing.
         ServerCheck::Other(program) => {
             println!(
@@ -342,7 +342,8 @@ fn parse_pid(text: &str) -> Option<i32> {
 /// any program, so only a process run as `sentinel ... start` (or Python's
 /// `sentinel.cli ... start`) counts as the server.
 enum ServerCheck {
-    /// No process we may signal has the PID.
+    /// No process we may signal has the PID, or the process started after
+    /// the PID file was written, so it did not write it.
     Gone,
     Sentinel,
     /// A program that does not look like Sentinel, by name, or None when its
@@ -350,8 +351,8 @@ enum ServerCheck {
     Other(Option<String>),
 }
 
-fn server_check(pid: i32) -> ServerCheck {
-    if !is_process_running(pid) {
+fn server_check(pid: i32, pid_path: &std::path::Path) -> ServerCheck {
+    if !is_process_running(pid) || started_after_written(pid, pid_path) {
         return ServerCheck::Gone;
     }
     if cfg!(windows) {
@@ -363,6 +364,70 @@ fn server_check(pid: i32) -> ServerCheck {
         Some(args) => ServerCheck::Other(args.first().map(|arg| program_name(arg).to_string())),
         None => ServerCheck::Other(None),
     }
+}
+
+/// How much later than the PID file's mtime a process must have started to
+/// count as another program. The server writes its file after it starts, so
+/// its own start is never later; the slack covers file times that are a
+/// second or two coarse (HFS+, FAT) and Linux's whole-second boot time.
+const START_SLACK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether the process started clearly after the PID file was written: then
+/// it is not the server that wrote it (the PID was reused, as after a
+/// reboot or a kill that left the file). False when either time is unknown.
+fn started_after_written(pid: i32, pid_path: &std::path::Path) -> bool {
+    let Ok(written) = fs::metadata(pid_path).and_then(|meta| meta.modified()) else {
+        return false;
+    };
+    process_start_time(pid).is_some_and(|started| started > written + START_SLACK)
+}
+
+#[cfg(target_os = "macos")]
+fn process_start_time(pid: i32) -> Option<std::time::SystemTime> {
+    macos::start_time(pid)
+}
+
+/// From /proc/<pid>/stat (in clock ticks after boot) and the boot time in
+/// /proc/stat.
+#[cfg(target_os = "linux")]
+fn process_start_time(pid: i32) -> Option<std::time::SystemTime> {
+    unsafe extern "C" {
+        fn sysconf(name: std::ffi::c_int) -> std::ffi::c_long;
+    }
+    const SC_CLK_TCK: std::ffi::c_int = 2;
+    // SAFETY: sysconf takes any name and returns -1 for an unknown one.
+    let ticks = u64::try_from(unsafe { sysconf(SC_CLK_TCK) }).ok()?;
+    linux_start_time(
+        &fs::read_to_string(format!("/proc/{pid}/stat")).ok()?,
+        &fs::read_to_string("/proc/stat").ok()?,
+        ticks,
+    )
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn process_start_time(_pid: i32) -> Option<std::time::SystemTime> {
+    None
+}
+
+/// The start time from a /proc/<pid>/stat line (field 22, after the
+/// command name in parentheses, which may itself hold spaces and
+/// parentheses) and the `btime` line of /proc/stat.
+#[cfg(any(target_os = "linux", test))]
+fn linux_start_time(stat: &str, proc_stat: &str, ticks: u64) -> Option<std::time::SystemTime> {
+    let after_name = &stat[stat.rfind(')')? + 1..];
+    let start_ticks: u64 = after_name.split_whitespace().nth(19)?.parse().ok()?;
+    let boot: u64 = proc_stat
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))?
+        .trim()
+        .parse()
+        .ok()?;
+    if ticks == 0 {
+        return None;
+    }
+    let after_boot = std::time::Duration::from_secs(start_ticks / ticks)
+        + std::time::Duration::from_nanos((start_ticks % ticks) * 1_000_000_000 / ticks);
+    Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(boot) + after_boot)
 }
 
 fn describe(program: &Option<String>) -> String {
@@ -446,6 +511,8 @@ mod macos {
 
     const CTL_KERN: c_int = 1;
     const KERN_ARGMAX: c_int = 8;
+    const KERN_PROC: c_int = 14;
+    const KERN_PROC_PID: c_int = 1;
     const KERN_PROCARGS2: c_int = 49;
 
     unsafe extern "C" {
@@ -495,6 +562,41 @@ mod macos {
             return None;
         }
         super::parse_procargs2(buffer.get(..size)?)
+    }
+
+    /// When the process started, from sysctl KERN_PROC_PID: a kinfo_proc
+    /// (648 bytes on 64-bit macOS) that begins with p_starttime, a timeval.
+    /// Unlike proc_pidinfo this also answers for other users' processes.
+    pub(super) fn start_time(pid: i32) -> Option<std::time::SystemTime> {
+        let mut buffer = [0u8; 1024];
+        let mut size = buffer.len();
+        let mib = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid];
+        // SAFETY: the buffer is `size` bytes long; the kernel writes at most that.
+        let status = unsafe {
+            sysctl(
+                mib.as_ptr(),
+                4,
+                buffer.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null(),
+                0,
+            )
+        };
+        // No such process leaves size at 0.
+        if status != 0 || size < 648 {
+            return None;
+        }
+        let secs = i64::from_ne_bytes(buffer[..8].try_into().ok()?);
+        let micros = i32::from_ne_bytes(buffer[8..12].try_into().ok()?);
+        let secs = u64::try_from(secs).ok().filter(|secs| *secs > 0)?;
+        let micros = u64::try_from(micros)
+            .ok()
+            .filter(|micros| *micros < 1_000_000)?;
+        Some(
+            std::time::UNIX_EPOCH
+                + std::time::Duration::from_secs(secs)
+                + std::time::Duration::from_micros(micros),
+        )
     }
 }
 
@@ -569,7 +671,7 @@ fn status(config_path: PathBuf) -> Result<(), String> {
 
     let pid_path = data_dir.join("sentinel.pid");
     if pid_path.exists() {
-        match read_pid(&pid_path).map(|pid| (pid, server_check(pid))) {
+        match read_pid(&pid_path).map(|pid| (pid, server_check(pid, &pid_path))) {
             None => println!("Server: not running (invalid PID file)"),
             Some((pid, ServerCheck::Sentinel)) => println!(
                 "Server: running (PID {pid}) on {}:{}",
@@ -845,9 +947,69 @@ fn default_config_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     fn args(line: &[&str]) -> Vec<String> {
         line.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    /// Field 22 counts from the line's start; the command name may hold
+    /// spaces and a ')' of its own.
+    #[test]
+    fn linux_start_time_reads_field_22_after_the_name() {
+        let stat = "4242 (a) b (c) S 1 4242 4242 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 \
+                    12345 1000 50 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 3 0 0";
+        let proc_stat = "cpu  1 2 3\nbtime 1700000000\nprocesses 9\n";
+        assert_eq!(
+            linux_start_time(stat, proc_stat, 100),
+            Some(UNIX_EPOCH + Duration::from_secs(1_700_000_123) + Duration::from_millis(450))
+        );
+        assert_eq!(linux_start_time(stat, proc_stat, 0), None);
+        assert_eq!(linux_start_time(stat, "cpu 1 2 3\n", 100), None);
+        assert_eq!(linux_start_time("4242 (a b c", proc_stat, 100), None);
+        assert_eq!(linux_start_time("4242 (a) S 1 2", proc_stat, 100), None);
+    }
+
+    /// A process that started after its PID file was written is stale; one
+    /// that started before, or within the slack, is not. A PID file that
+    /// does not exist decides nothing.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn started_after_written_compares_with_the_pid_file_mtime() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("sentinel.pid");
+        let pid = i32::try_from(std::process::id()).unwrap();
+        let started = process_start_time(pid).unwrap();
+        let set = |when: SystemTime| {
+            fs::write(&path, "1").unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        };
+        set(started - Duration::from_secs(3));
+        assert!(started_after_written(pid, &path));
+        set(started - Duration::from_secs(1));
+        assert!(!started_after_written(pid, &path));
+        set(SystemTime::now());
+        assert!(!started_after_written(pid, &path));
+        assert!(!started_after_written(pid, &dir.path().join("none")));
+    }
+
+    /// The start time of this test process is a moment ago; that of PID 1,
+    /// another user's process, can be read too; a PID no process has gives
+    /// nothing.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn process_start_time_of_this_process_pid_1_and_none() {
+        let own = process_start_time(i32::try_from(std::process::id()).unwrap()).unwrap();
+        let age = SystemTime::now().duration_since(own).unwrap();
+        assert!(age < Duration::from_secs(600), "{age:?}");
+        let init = process_start_time(1).unwrap();
+        assert!(init <= own);
+        assert_eq!(process_start_time(i32::MAX), None);
     }
 
     #[test]
@@ -976,7 +1138,7 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        let check = server_check(pid);
+        let check = server_check(pid, std::path::Path::new("/nonexistent/sentinel.pid"));
         let _ = child.wait();
         assert!(matches!(check, ServerCheck::Other(None)));
     }
