@@ -730,10 +730,11 @@ fn is_process_running(pid: i32) -> bool {
 /// kill(2) itself, for a system with no `kill` program: it comes with
 /// procps, which minimal Linux images (Debian slim, for one) leave out. The
 /// program stays first so tests can put a fake one on PATH. Signal 0 only
-/// asks whether the process exists; EPERM means it does, as `kill -0` says.
+/// asks whether the process exists. Like `kill -0` and Python's os.kill,
+/// it answers false for a process we may not signal (EPERM): another
+/// user's process is not our server.
 #[cfg(unix)]
 fn signal_without_program(pid: &str, signal: std::ffi::c_int) -> bool {
-    const EPERM: i32 = 1;
     unsafe extern "C" {
         fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
     }
@@ -742,10 +743,7 @@ fn signal_without_program(pid: &str, signal: std::ffi::c_int) -> bool {
         return false;
     };
     // SAFETY: kill takes two integers and touches none of our memory.
-    if unsafe { kill(pid, signal) } == 0 {
-        return true;
-    }
-    signal == 0 && std::io::Error::last_os_error().raw_os_error() == Some(EPERM)
+    unsafe { kill(pid, signal) == 0 }
 }
 
 fn terminate_process(pid: i32) -> Result<(), String> {
@@ -1068,14 +1066,19 @@ mod tests {
     use super::*;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    /// Signal 0 through kill(2): this process and PID 1 exist (for a user
-    /// other than root, PID 1 answers EPERM), a PID past the limit does not,
-    /// and 0 and negative PIDs are refused before kill(2) sees them.
+    /// Signal 0 through kill(2): this process exists, a PID past the limit
+    /// does not, PID 1 is another user's (EPERM) unless we are root, and 0
+    /// and negative PIDs are refused before kill(2) sees them.
     #[cfg(unix)]
     #[test]
     fn signal_without_program_tells_live_pids_from_gone_ones() {
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        // SAFETY: geteuid takes nothing and cannot fail.
+        let root = unsafe { geteuid() } == 0;
         assert!(signal_without_program(&std::process::id().to_string(), 0));
-        assert!(signal_without_program("1", 0));
+        assert_eq!(signal_without_program("1", 0), root);
         assert!(!signal_without_program("2147483647", 0));
         assert!(!signal_without_program("0", 0));
         assert!(!signal_without_program("-1", 0));

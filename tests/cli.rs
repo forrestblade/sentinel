@@ -1297,6 +1297,55 @@ fn stop_terminates_a_server_without_a_kill_program() {
     assert!(!pid_path.exists());
 }
 
+/// Whether the tests run as root, for whom PID 1 is not another user's.
+#[cfg(unix)]
+fn is_root() -> bool {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid takes nothing and cannot fail.
+    unsafe { geteuid() == 0 }
+}
+
+/// A PID file naming another user's process (PID 1 here, as after a reboot
+/// hands the PID to a system daemon) gets the same answer with and without
+/// a `kill` program: `kill -0` fails with EPERM, and so does Python's
+/// os.kill, so both call the file stale. Never signals PID 1: the check is
+/// signal 0, and the test does not run as root.
+#[cfg(unix)]
+#[test]
+fn a_pid_of_another_user_reads_the_same_without_a_kill_program() {
+    if is_root() {
+        eprintln!("skipped: PID 1 is root's own process");
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let empty_path = dir.path().join("empty-bin");
+    fs::create_dir_all(&empty_path).unwrap();
+    let config_path = write_config(&dir);
+    let config = load_config(&config_path).unwrap();
+    let data_dir = std::path::PathBuf::from(&config.server.data_dir);
+    fs::create_dir_all(&data_dir).unwrap();
+    let pid_path = data_dir.join("sentinel.pid");
+    let real_path = std::env::var_os("PATH").unwrap_or_default();
+    for path in [real_path.as_os_str(), empty_path.as_os_str()] {
+        fs::write(&pid_path, "1\n").unwrap();
+        bin()
+            .env("PATH", path)
+            .args(["--config", config_path.to_str().unwrap(), "status"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Server: not running (stale PID)"));
+        bin()
+            .env("PATH", path)
+            .args(["--config", config_path.to_str().unwrap(), "stop"])
+            .assert()
+            .success()
+            .stdout("Sentinel was not running (stale PID file).\n");
+        assert!(!pid_path.exists(), "{path:?}");
+    }
+}
+
 /// A server killed with SIGTERM or SIGINT (kill, Ctrl+C, logout) removes
 /// its own PID file, so the next start does not find a dead one.
 #[cfg(unix)]
