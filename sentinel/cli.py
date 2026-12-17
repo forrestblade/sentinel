@@ -296,6 +296,17 @@ def _check_pid_file(pid: int, pid_path: Path) -> str:
 DAEMON_START_TIMEOUT = 15.0
 
 
+def _daemon_options() -> dict:
+    """How the background server is cut off from this terminal, so closing
+    it or Ctrl+C there does not end the server: its own session on POSIX.
+    Windows ignores start_new_session; there it gets no console and its own
+    process group."""
+    if os.name == "nt":
+        # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        return {"creationflags": 0x00000008 | 0x00000200}
+    return {"start_new_session": True}
+
+
 def _local_host(host: str) -> str:
     """The address to reach a server bound to host from this machine."""
     return "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
@@ -568,9 +579,10 @@ def start(ctx: click.Context, host: str | None, port: int | None, daemon: bool) 
         proc = subprocess.Popen(
             [sys.executable, "-m", "sentinel.cli", "--config", str(config_path), "start",
              "--host", h, "--port", str(p)],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            start_new_session=True,
+            **_daemon_options(),
         )
         if not _wait_for_daemon(proc, h, p, DAEMON_START_TIMEOUT):
             if proc.poll() is not None:

@@ -245,8 +245,8 @@ def _left_alone(pid, program, pid_path):
             "server is running.\n")
 
 
-posix_only = pytest.mark.skipif(os.name == "nt",
-                                reason="needs /bin/sh or sleep, or a command line Windows does not read")
+posix_only = pytest.mark.skipif(
+    os.name == "nt", reason="needs /bin/sh or sleep, or a command line Windows does not read")
 
 
 def _written_ago(path, secs):
@@ -961,7 +961,22 @@ def test_daemon_start_reports_a_server_that_does_not_answer(tmp_path, monkeypatc
     assert result.exit_code == 0, result.output
     assert result.output == ("Sentinel started in background (PID 4242) but is not answering "
                              "on 127.0.0.1:9811 after 15 s.\n")
-    assert len(spawned) == 1 and spawned[0]["start_new_session"] is True
+    assert len(spawned) == 1
+    assert spawned[0].items() >= cli_module._daemon_options().items()
+    assert spawned[0]["stdin"] == cli_module.subprocess.DEVNULL
+
+
+@pytest.mark.parametrize("name, options", [
+    ("posix", {"start_new_session": True}),
+    # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP: Windows ignores
+    # start_new_session, and a child on the terminal's console ends with it.
+    ("nt", {"creationflags": 0x00000008 | 0x00000200}),
+])
+def test_daemon_is_cut_off_from_the_terminal(monkeypatch, name, options):
+    from sentinel import cli as cli_module
+
+    monkeypatch.setattr(cli_module.os, "name", name)
+    assert cli_module._daemon_options() == options
 
 
 @pytest.mark.parametrize("given, expected", [
