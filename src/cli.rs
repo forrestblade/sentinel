@@ -457,16 +457,14 @@ enum ServerCheck {
 }
 
 fn server_check(pid: i32, pid_path: &std::path::Path) -> ServerCheck {
+    if cfg!(windows) {
+        // One tasklist run answers whether the PID is alive and what runs it
+        // (no command line, only the image name); two could disagree. Windows
+        // tells no start time, so there is no started_after_written check.
+        return windows_server_check(windows_process(pid));
+    }
     if !is_process_running(pid) || started_after_written(pid, pid_path) {
         return ServerCheck::Gone;
-    }
-    if cfg!(windows) {
-        // tasklist shows no command line, only the image name.
-        return match windows_image(pid) {
-            Some(image) if is_server_image(&image) => ServerCheck::Sentinel,
-            Some(image) => ServerCheck::Other(Some(image)),
-            None => ServerCheck::Other(None),
-        };
     }
     match process_args(pid) {
         Some(args) if is_server_command(&args) => ServerCheck::Sentinel,
@@ -726,15 +724,49 @@ fn parse_procargs2(bytes: &[u8]) -> Option<Vec<String>> {
     (args.len() == argc).then_some(args)
 }
 
-/// The image name (`sentinel.exe`) of the process with this PID, from
-/// `tasklist`, or None if it lists no such process or cannot be run.
-fn windows_image(pid: i32) -> Option<String> {
+/// What `tasklist` says about a PID on Windows.
+#[derive(Debug, PartialEq)]
+enum WindowsProcess {
+    /// tasklist ran and does not list it.
+    NoProcess,
+    /// The image name (`sentinel.exe`) of the process with the PID.
+    Image(String),
+    /// tasklist could not be run or failed: the process may be there.
+    Unknown,
+}
+
+fn windows_process(pid: i32) -> WindowsProcess {
     let pid = pid.to_string();
     let output = std::process::Command::new("tasklist")
         .args(["/FO", "CSV", "/NH", "/FI", &format!("PID eq {pid}")])
         .output()
-        .ok()?;
-    tasklist_image(&String::from_utf8_lossy(&output.stdout), &pid)
+        .ok()
+        .map(|output| {
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            (output.status.success(), stdout)
+        });
+    tasklist_answer(output, &pid)
+}
+
+/// The answer in tasklist's exit status and output (None: it could not be
+/// run). Only a run that succeeds without listing the PID says it is gone.
+fn tasklist_answer(output: Option<(bool, String)>, pid: &str) -> WindowsProcess {
+    match output {
+        Some((true, stdout)) => match tasklist_image(&stdout, pid) {
+            Some(image) => WindowsProcess::Image(image),
+            None => WindowsProcess::NoProcess,
+        },
+        _ => WindowsProcess::Unknown,
+    }
+}
+
+fn windows_server_check(process: WindowsProcess) -> ServerCheck {
+    match process {
+        WindowsProcess::NoProcess => ServerCheck::Gone,
+        WindowsProcess::Image(image) if is_server_image(&image) => ServerCheck::Sentinel,
+        WindowsProcess::Image(image) => ServerCheck::Other(Some(image)),
+        WindowsProcess::Unknown => ServerCheck::Other(None),
+    }
 }
 
 /// The image name on the line of `tasklist /FO CSV /NH` output whose PID
@@ -760,7 +792,7 @@ fn is_server_image(image: &str) -> bool {
 /// Whether a process with this PID exists, as the Python CLI checks it.
 fn is_process_running(pid: i32) -> bool {
     if cfg!(windows) {
-        return windows_image(pid).is_some();
+        return windows_process(pid) != WindowsProcess::NoProcess;
     }
     let pid = pid.to_string();
     let output = std::process::Command::new("kill")
@@ -1226,6 +1258,57 @@ mod tests {
         let none = "INFO: No tasks are running which match the specified criteria.\r\n";
         assert_eq!(tasklist_image(none, "1234"), None);
         assert_eq!(tasklist_image("", "1234"), None);
+    }
+
+    /// One `tasklist` run answers both questions on Windows, whether the PID
+    /// is alive and what runs it: two runs could disagree when the server
+    /// exits between them. A run that fails or cannot start tells nothing,
+    /// so the PID counts as alive with an unreadable image, never as gone.
+    #[test]
+    fn tasklist_answer_counts_only_a_listing_without_the_pid_as_gone() {
+        let listed = "\"sentinel.exe\",\"1234\",\"Console\",\"1\",\"12,000 K\"\r\n";
+        let none = "INFO: No tasks are running which match the specified criteria.\r\n";
+        assert_eq!(
+            tasklist_answer(Some((true, listed.to_string())), "1234"),
+            WindowsProcess::Image("sentinel.exe".to_string())
+        );
+        assert_eq!(
+            tasklist_answer(Some((true, none.to_string())), "1234"),
+            WindowsProcess::NoProcess
+        );
+        assert_eq!(
+            tasklist_answer(Some((false, listed.to_string())), "1234"),
+            WindowsProcess::Unknown
+        );
+        assert_eq!(
+            tasklist_answer(Some((false, String::new())), "1234"),
+            WindowsProcess::Unknown
+        );
+        assert_eq!(tasklist_answer(None, "1234"), WindowsProcess::Unknown);
+    }
+
+    #[test]
+    fn windows_server_check_follows_the_one_answer() {
+        assert!(matches!(
+            windows_server_check(WindowsProcess::NoProcess),
+            ServerCheck::Gone
+        ));
+        assert!(matches!(
+            windows_server_check(WindowsProcess::Image("sentinel.exe".to_string())),
+            ServerCheck::Sentinel
+        ));
+        assert!(matches!(
+            windows_server_check(WindowsProcess::Image("python.exe".to_string())),
+            ServerCheck::Sentinel
+        ));
+        assert!(matches!(
+            windows_server_check(WindowsProcess::Image("notepad.exe".to_string())),
+            ServerCheck::Other(Some(ref image)) if image == "notepad.exe"
+        ));
+        assert!(matches!(
+            windows_server_check(WindowsProcess::Unknown),
+            ServerCheck::Other(None)
+        ));
     }
 
     /// The images a server runs as on Windows: the Rust binary, or Python's
