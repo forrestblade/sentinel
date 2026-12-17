@@ -46,9 +46,9 @@ def _is_process_running(pid: int) -> bool:
     except ProcessLookupError:
         return False
     except PermissionError:
-        # Another user's process (PID 1, say) is not our server; Rust's
-        # `kill -0` fails the same way.
-        return False
+        # Another user's process: it exists. Its command line decides
+        # whether it is a server, as for any other.
+        return True
 
 
 def _process_args(pid: int) -> list[str] | None:
@@ -574,8 +574,12 @@ def stop(ctx: click.Context) -> None:
         try:
             _terminate_process(pid)
             stopped = True
-        except (ProcessLookupError, PermissionError, subprocess.CalledProcessError):
-            pass
+        except (OSError, subprocess.CalledProcessError):
+            # Gone in the meantime, or still there and not ours to signal
+            # (another user's server, or no taskkill on Windows).
+            if _is_process_running(pid):
+                raise _UserError(f"Sentinel (PID {pid}) is running but stop could not signal "
+                                 "it; it may be another user's. Left the PID file.") from None
     if stopped and not _wait_until_gone(pid, pid_path):
         raise _UserError(f"Sentinel (PID {pid}) is still running {STOP_WAIT:g} s after SIGTERM; "
                          "left the PID file. Run stop again to signal it once more.")

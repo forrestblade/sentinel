@@ -4,6 +4,7 @@ Rust CLI, not a Python traceback."""
 import os
 import re
 import signal
+import subprocess
 import sys
 import time
 
@@ -141,36 +142,58 @@ def not_permitted(monkeypatch):
 
 
 @posix_kill
-def test_stop_reports_a_pid_it_may_not_signal_as_stale(tmp_path, not_permitted):
-    config, data = _initialised(tmp_path)
-    (data / "sentinel.pid").write_text("1\n")
-    result = _run("--config", str(config), "stop")
-    assert result.exit_code == 0, result.output
-    assert "Sentinel was not running (stale PID file)." in result.output
-    assert not (data / "sentinel.pid").exists()
-    assert not_permitted == [(1, 0)], "stop sent a signal, not only the check"
+def test_a_pid_it_may_not_signal_is_alive(not_permitted):
+    """EPERM means the process exists; only ESRCH means it is gone."""
+    from sentinel.cli import _is_process_running
+
+    assert _is_process_running(1)
+    assert not_permitted == [(1, 0)]
 
 
 @posix_kill
-def test_status_reports_a_pid_it_may_not_signal_as_stale(tmp_path, not_permitted):
+def test_status_and_stop_leave_another_users_program_alone(tmp_path, not_permitted, monkeypatch):
+    """Another user's live process is not stale: its command line decides,
+    and one that is not a server is left alone, PID file and all."""
+    monkeypatch.setattr("sentinel.cli._process_args", lambda pid: ["/sbin/launchd"])
     config, data = _initialised(tmp_path)
-    (data / "sentinel.pid").write_text("1\n")
-    result = _run("--config", str(config), "status")
-    assert result.exit_code == 0, result.output
-    assert "Server: not running (stale PID)" in result.output
+    pid_path = data / "sentinel.pid"
+    pid_path.write_text("1\n")
+    status = _run("--config", str(config), "status")
+    assert status.exit_code == 0, status.output
+    assert 'Server: unknown (PID 1 is "launchd"' in status.output
+    stop = _run("--config", str(config), "stop")
+    assert stop.exit_code == 0, stop.output
+    assert stop.output == _left_alone(1, '"launchd"', pid_path)
+    assert pid_path.exists()
+    assert {sig for _, sig in not_permitted} == {0}, "a signal was sent, not only the check"
 
 
 @posix_kill
-def test_start_replaces_a_pid_file_naming_another_users_process(tmp_path, not_permitted,
-                                                                 monkeypatch):
+def test_stop_keeps_the_pid_file_of_a_server_it_may_not_signal(tmp_path, not_permitted,
+                                                               monkeypatch):
+    """Another user's server: SIGTERM is refused, so it is still running.
+    stop says so, exits 1 and keeps the PID file."""
+    monkeypatch.setattr("sentinel.cli._process_args", lambda pid: ["sentinel", "start"])
+    config, data = _initialised(tmp_path)
+    pid_path = data / "sentinel.pid"
+    pid_path.write_text("1\n")
+    _assert_message(_run("--config", str(config), "stop"),
+                    "Sentinel (PID 1) is running but stop could not signal it")
+    assert pid_path.exists()
+    assert not_permitted == [(1, 0), (1, signal.SIGTERM), (1, 0)]
+
+
+@posix_kill
+def test_start_refuses_a_pid_file_naming_another_users_server(tmp_path, not_permitted,
+                                                              monkeypatch):
+    monkeypatch.setattr("sentinel.cli._process_args", lambda pid: ["sentinel", "start"])
     config, data = _initialised(tmp_path)
     (data / "sentinel.pid").write_text("1\n")
     started = []
     monkeypatch.setattr("sentinel.server.run_server", lambda *args: started.append(args))
-    result = _run("--config", str(config), "start")
-    assert result.exit_code == 0, result.output
-    assert len(started) == 1
-    assert not (data / "sentinel.pid").exists()
+    _assert_message(_run("--config", str(config), "start"), "Sentinel already running (PID 1)")
+    assert started == []
+    assert (data / "sentinel.pid").exists()
 
 
 @pytest.fixture
@@ -780,6 +803,7 @@ def test_stop_reports_a_server_gone_before_the_sigterm_as_stale(tmp_path, monkey
         raise ProcessLookupError(3, "No such process")
 
     monkeypatch.setattr(cli_module, "_server_check", lambda pid: cli_module.SENTINEL)
+    monkeypatch.setattr(cli_module, "_is_process_running", lambda pid: False)
     monkeypatch.setattr(cli_module, "_terminate_process", gone)
     config, data = _initialised(tmp_path)
     (data / "sentinel.pid").write_text("4242\n")
@@ -787,6 +811,29 @@ def test_stop_reports_a_server_gone_before_the_sigterm_as_stale(tmp_path, monkey
     assert result.exit_code == 0, result.output
     assert result.output == "Sentinel was not running (stale PID file).\n"
     assert not (data / "sentinel.pid").exists()
+
+
+@pytest.mark.parametrize("error", [PermissionError(1, "Operation not permitted"),
+                                   FileNotFoundError(2, "No such file: 'taskkill'"),
+                                   subprocess.CalledProcessError(1, "taskkill")])
+def test_stop_keeps_the_pid_file_when_its_signal_fails_and_the_server_lives(tmp_path,
+                                                                           monkeypatch, error):
+    """A SIGTERM or taskkill that fails while the process is still there
+    (another user's server; no taskkill on Windows) is no stop and no stale
+    file: stop exits 1 and keeps the PID file."""
+    from sentinel import cli as cli_module
+
+    def refused(pid):
+        raise error
+
+    monkeypatch.setattr(cli_module, "_server_check", lambda pid: cli_module.SENTINEL)
+    monkeypatch.setattr(cli_module, "_terminate_process", refused)
+    monkeypatch.setattr(cli_module, "_is_process_running", lambda pid: True)
+    config, data = _initialised(tmp_path)
+    (data / "sentinel.pid").write_text("4242\n")
+    _assert_message(_run("--config", str(config), "stop"),
+                    "Sentinel (PID 4242) is running but stop could not signal it")
+    assert (data / "sentinel.pid").exists()
 
 
 def test_stop_does_not_fail_when_the_server_removes_its_pid_file_first(tmp_path, monkeypatch):
