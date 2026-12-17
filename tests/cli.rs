@@ -1539,7 +1539,10 @@ fn a_server_ended_by_a_signal_it_does_not_handle_leaves_a_stale_pid_file() {
             pid_path.exists() && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
         }));
         send_signal(pid, signal);
-        assert!(wait_until(|| server.exited()), "server still running after {name}");
+        assert!(
+            wait_until(|| server.exited()),
+            "server still running after {name}"
+        );
         let status = server.0.wait().unwrap();
         assert_eq!(status.signal(), Some(signal), "{name}: {status:?}");
         assert_eq!(
