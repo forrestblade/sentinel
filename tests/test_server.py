@@ -107,6 +107,21 @@ async def test_session_missing_key(aiohttp_client, sentinel_app):
     assert resp.status == 400
 
 
+@pytest.mark.parametrize("path", ["/session", "/session/end", "/gate", "/receipt", "/transition"])
+async def test_post_routes_refuse_a_body_nested_past_the_recursion_limit(
+    aiohttp_client, sentinel_app, path
+):
+    """json.loads raises RecursionError on this body, not JSONDecodeError; the
+    Rust server answers 400 (tests/server.rs), so must this one."""
+    client = await aiohttp_client(sentinel_app)
+    body = b"[" * 100_000 + b"]" * 100_000
+    resp = await client.post(path, data=body, headers={"Content-Type": "application/json"})
+    assert resp.status == 400
+    assert (await resp.json()) == {"error": "Invalid JSON"}
+    # the server still answers afterwards
+    assert (await client.get("/health")).status == 200
+
+
 async def test_state(aiohttp_client, sentinel_app):
     client = await aiohttp_client(sentinel_app)
     resp = await client.get("/state")
