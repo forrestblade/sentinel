@@ -1019,13 +1019,19 @@ class _FakeKernel32:
         def open_process(access, inherit, pid):
             return handle
 
+        # exit_code None: the call fails.
         def get_exit_code_process(handle, code):
+            if exit_code is None:
+                return 0
             code._obj.value = exit_code
             return 1
 
+        def close_handle(handle):
+            self.closed.append(handle)
+
         self.OpenProcess = open_process
         self.GetExitCodeProcess = get_exit_code_process
-        self.CloseHandle = self.closed.append
+        self.CloseHandle = close_handle
 
 
 @pytest.mark.parametrize("handle, exit_code, running", [
@@ -1033,6 +1039,7 @@ class _FakeKernel32:
     (88, 259, True),        # STILL_ACTIVE
     (88, 0, False),         # exited, a handle still open
     (88, 1, False),
+    (88, None, True),       # the exit code cannot be read: the process is there
 ])
 def test_windows_process_check_counts_an_exited_process_as_gone(monkeypatch, handle, exit_code,
                                                                running):
