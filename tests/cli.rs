@@ -1302,14 +1302,11 @@ fn stop_terminates_a_server_without_a_kill_program() {
     stop_terminates_a_server_with_path(&dir, &empty_path);
 }
 
-/// And with a `kill` it cannot run (no execute bit).
+/// And with a `kill` it cannot run (no execute bit). Root cannot run it
+/// either: execve wants at least one execute bit, also for root.
 #[cfg(unix)]
 #[test]
 fn stop_terminates_a_server_when_kill_cannot_run() {
-    if is_root() {
-        eprintln!("skipped: root may run a file without its execute bit");
-        return;
-    }
     let dir = TempDir::new().unwrap();
     let bin_dir = dir.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
@@ -1353,10 +1350,6 @@ fn stop_terminates_a_server_with_path(dir: &TempDir, empty_path: &std::path::Pat
 #[cfg(unix)]
 #[test]
 fn status_sees_a_live_server_when_kill_cannot_run() {
-    if is_root() {
-        eprintln!("skipped: root may run a file without its execute bit");
-        return;
-    }
     let dir = TempDir::new().unwrap();
     let bin_dir = dir.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
