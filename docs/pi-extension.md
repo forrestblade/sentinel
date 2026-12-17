@@ -81,7 +81,7 @@ The extension transitions before it asks `/gate`, so with the ten-state config e
 ## Things to know
 
 - Auto-start polls `/health` for up to 5 s. The Rust server answered within about 0.1 s on an M3 Pro and the Python server within about 1.3 s. Until 2026-12-12 the extension waited a fixed 0.8 s, which was too short for Python: the session began without its own chain and the first calls failed open.
-- An auto-started server keeps running after pi exits. Stop it with `sentinel stop`.
+- An auto-started server keeps running after pi exits, however pi ends: it runs in its own process group, so a signal that ends pi, SIGKILL or (macOS) SIGEMT included, which Node cannot catch, does not reach it. Stop it with `sentinel stop`. A pi ended during auto-start's wait leaves `start`'s error file in the temp directory.
 - Python and Rust both install a command named `sentinel`. Whichever comes first on `PATH` is the one auto-start runs, unless `SENTINEL_COMMAND` says otherwise.
 
 ## Checked end to end
