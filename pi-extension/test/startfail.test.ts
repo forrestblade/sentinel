@@ -2,6 +2,7 @@ import { after, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   chmodSync,
+  lstatSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -90,6 +91,8 @@ describe("auto-start that fails", () => {
         warning?.message,
         `Sentinel off; fail-open. (could not start ${command}: exited with code 1)`,
       );
+      // Not ours, so not removed either.
+      assert.ok(lstatSync(link).isSymbolicLink(), "the planted link was removed");
     } finally {
       crypto.randomUUID = randomUUID;
       syncBuiltinESMExports();

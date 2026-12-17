@@ -86,14 +86,15 @@ function startSentinel(): StartAttempt {
   } catch {
     // No log: start's error is then reported by its exit code alone.
   }
-  // Whatever is at the name if the open failed is not ours: never read it.
+  // Whatever is at the name if the open failed is not ours: never read or remove it.
   const opened = typeof log === "number";
   const attempt: StartAttempt = {
     done() {
+      if (!opened) return;
       try {
         unlinkSync(logPath);
       } catch {
-        // Not created, or Windows will not remove a file the server holds open.
+        // Gone already, or Windows will not remove a file the server holds open.
       }
     },
   };
