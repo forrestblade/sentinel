@@ -1147,6 +1147,50 @@ def test_windows_process_check_with_the_real_kernel32():
         proc.wait()
     # proc still holds its handle here (until it is collected).
     assert not _is_process_running(proc.pid)
+    # A PID no process has: OpenProcess fails with ERROR_INVALID_PARAMETER,
+    # the one failure that counts as gone. Windows PIDs are multiples of 4
+    # and stay far below this one.
+    assert not _is_process_running(2**31 - 4)
+
+
+@pytest.mark.parametrize("last_error, output, kept", [
+    (87, "Sentinel was not running (stale PID file).\n", False),
+    (5, None, True),
+])
+def test_stop_on_windows_removes_the_pid_file_only_for_a_free_pid(tmp_path, monkeypatch,
+                                                                    last_error, output, kept):
+    """stop end to end with a faked kernel32 whose OpenProcess fails: only
+    ERROR_INVALID_PARAMETER (87) makes the file stale; access denied (5)
+    leaves it, signals nothing and exits 0. Faked only: the real kernel32
+    test above is the one that runs on Windows."""
+    import ctypes
+
+    config, data = _initialised(tmp_path)
+    pid_path = data / "sentinel.pid"
+    pid_path.write_text("4242\n")
+    signals = []
+    kernel32 = _FakeKernel32(0, None)
+    from sentinel import cli as cli_module
+
+    # Windows only to the CLI's own checks: os.name "nt" for everything
+    # would also make pathlib and click look for Windows paths.
+    class NtOs:
+        name = "nt"
+
+        def __getattr__(self, attr):
+            return getattr(os, attr)
+
+    monkeypatch.setattr(cli_module, "os", NtOs())
+    monkeypatch.setattr(ctypes, "WinDLL", lambda name, **kwargs: kernel32, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: last_error, raising=False)
+    monkeypatch.setattr(cli_module, "_started_after_written", lambda pid, path: False)
+    monkeypatch.setattr(cli_module, "_terminate_process", signals.append)
+    result = _run("--config", str(config), "stop")
+    assert result.exit_code == 0, result.output
+    program = "a program whose command line could not be read"
+    assert result.output == (output or _left_alone(4242, program, pid_path))
+    assert pid_path.exists() is kept
+    assert signals == []
 
 
 def test_files_the_rust_side_wrote_are_read_as_utf8_whatever_the_locale(tmp_path):
