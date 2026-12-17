@@ -369,7 +369,13 @@ async fn post_routes_refuse_a_body_nested_past_the_depth_limit() {
             .replace('"', "\\u0022");
         nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
     }
-    for path in ["/session", "/session/end", "/gate", "/receipt", "/transition"] {
+    for path in [
+        "/session",
+        "/session/end",
+        "/gate",
+        "/receipt",
+        "/transition",
+    ] {
         let (_dir, app) = app();
         let response = app
             .oneshot(
