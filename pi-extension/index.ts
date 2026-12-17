@@ -95,13 +95,13 @@ function startSentinel(): StartAttempt {
       }
     },
   };
-  const args = SENTINEL_CONFIG ? ["--config", SENTINEL_CONFIG, "start"] : ["start"];
+  const { file, args, shell } = startCommand(process.platform, SENTINEL_COMMAND, SENTINEL_CONFIG);
   try {
-    const child = spawn(SENTINEL_COMMAND, args, {
+    const child = spawn(file, args, {
       detached: true,
       stdio: ["ignore", "ignore", log],
       windowsHide: true,
-      shell: process.platform === "win32",
+      shell,
     });
     // Without a listener a missing command (ENOENT) is an uncaught exception in pi.
     child.on("error", (error) => {
@@ -117,6 +117,15 @@ function startSentinel(): StartAttempt {
     if (typeof log === "number") closeSync(log);
   }
   return attempt;
+}
+
+/** How `start` is run: the program and its arguments, or on Windows one
+ * line for cmd.exe, joined with spaces and unquoted, as Node joined them
+ * before. Arguments beside shell: true print DEP0190 on Node 24 and later. */
+export function startCommand(platform: NodeJS.Platform, command: string, config: string | undefined) {
+  const args = config ? ["--config", config, "start"] : ["start"];
+  if (platform === "win32") return { file: [command, ...args].join(" "), args: [] as string[], shell: true };
+  return { file: command, args, shell: false };
 }
 
 function startFailure(logPath: string, code: number | null, signal: string | null) {
