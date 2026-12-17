@@ -1,5 +1,7 @@
 """Tests for configuration loading and validation."""
 
+import sys
+
 import pytest
 import yaml
 
@@ -168,8 +170,13 @@ def test_invalid_regex_in_guard(tmp_path):
     b"fsm: {initial_state: a, states: {a: {}}, transitions: [{from: a, to: a, guards: [{field: [f], pattern: x}]}]}",
     b"fsm: {initial_state: a, states: {a: {}}, transitions: [{from: a, to: a, guards: [{field: 5, pattern: x}]}]}",
     b"fsm: {initial_state: a, states: {a: {}}, transitions: [{from: a, to: a, guards: [{field: null, pattern: x}]}]}",
-    # expanduser raises RuntimeError for ~name when there is no such user
-    b"server: {data_dir: ~no-such-user-sentinel/data}\nfsm: {initial_state: a, states: {a: {}}}",
+    # expanduser raises RuntimeError for ~name when there is no such user.
+    # Not on Windows: there ntpath.expanduser guesses the home folder's
+    # sibling named name and does not check that the user exists.
+    pytest.param(
+        b"server: {data_dir: ~no-such-user-sentinel/data}\nfsm: {initial_state: a, states: {a: {}}}",
+        marks=pytest.mark.skipif(sys.platform == "win32", reason="Windows expanduser does not check ~name"),
+    ),
 ])
 def test_malformed_config_raises_config_error(tmp_path, text):
     config_file = tmp_path / "sentinel.yaml"
