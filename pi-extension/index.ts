@@ -86,6 +86,8 @@ function startSentinel(): StartAttempt {
   } catch {
     // No log: start's error is then reported by its exit code alone.
   }
+  // Whatever is at the name if the open failed is not ours: never read it.
+  const opened = typeof log === "number";
   const attempt: StartAttempt = {
     done() {
       try {
@@ -110,7 +112,7 @@ function startSentinel(): StartAttempt {
     // A start that exits before the server answers has given up (the PID file
     // names another program, the port is taken, no keys): say why.
     child.on("exit", (code, signal) => {
-      attempt.error ??= new Error(startFailure(logPath, code, signal));
+      attempt.error ??= new Error(startFailure(opened ? logPath : undefined, code, signal));
     });
     child.unref();
   } finally {
@@ -128,10 +130,10 @@ export function startCommand(platform: NodeJS.Platform, command: string, config:
   return { file: command, args, shell: false };
 }
 
-function startFailure(logPath: string, code: number | null, signal: string | null) {
+function startFailure(logPath: string | undefined, code: number | null, signal: string | null) {
   let text = "";
   try {
-    text = readFileSync(logPath, "utf8").split(/\s*\n\s*/).filter(Boolean).join(" ");
+    if (logPath) text = readFileSync(logPath, "utf8").split(/\s*\n\s*/).filter(Boolean).join(" ");
   } catch {
     // Fall back to the exit code.
   }

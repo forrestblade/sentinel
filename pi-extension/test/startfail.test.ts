@@ -83,10 +83,13 @@ describe("auto-start that fails", () => {
       await pi.emit("session_start", { reason: "startup" });
       await pi.emit("session_shutdown", { reason: "quit" });
       assert.equal(readFileSync(victim, "utf8"), "keep\n");
-      // The attempt used the planted name: start's error never reached a log.
+      // The attempt used the planted name, so start's error never reached a
+      // log; nor is the file behind the link read back as if it were one.
       const warning = pi.notes.find((n) => n.level === "warning");
-      assert.ok(warning, "no warning");
-      assert.doesNotMatch(warning.message, /PID 4242/);
+      assert.equal(
+        warning?.message,
+        `Sentinel off; fail-open. (could not start ${command}: exited with code 1)`,
+      );
     } finally {
       crypto.randomUUID = randomUUID;
       syncBuiltinESMExports();
