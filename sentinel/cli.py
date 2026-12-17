@@ -364,7 +364,7 @@ def _pid_file_text(pid_path: Path) -> str | None:
     file that goes between an exists() check and this read counts as none:
     the server removes its own file as it exits, at any moment."""
     try:
-        return pid_path.read_text(errors="replace").strip()
+        return pid_path.read_text(encoding="utf-8", errors="replace").strip()
     except FileNotFoundError:
         return None
 
