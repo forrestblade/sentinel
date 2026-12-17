@@ -1,6 +1,7 @@
 """Configuration loading and validation."""
 
 import re
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -99,8 +100,13 @@ def _pattern(value: object, where: str) -> str:
     if not isinstance(value, str):
         raise ConfigError(f"Invalid regex in {where}: {value!r} is not a string")
     try:
-        re.compile(value)
-    except (re.error, RecursionError, OverflowError) as e:
+        # A FutureWarning means the pattern has a character set Python reads
+        # as plain text and a later version, or Rust's regex, as something
+        # else (`[[a]` is an error in Rust). Refuse it, as Rust does.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            re.compile(value)
+    except (re.error, FutureWarning, RecursionError, OverflowError) as e:
         raise ConfigError(f"Invalid regex in {where}: {e}") from e
     return value
 

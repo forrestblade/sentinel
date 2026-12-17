@@ -74,14 +74,14 @@ The extension transitions before it asks `/gate`, so with the ten-state config e
 ## Environment variables
 
 - `SENTINEL_URL`: server address, default `http://127.0.0.1:9800`
-- `SENTINEL_COMMAND`: what auto-start runs, default `sentinel` from `PATH`. Set it to the Rust binary to auto-start that one.
+- `SENTINEL_COMMAND`: what auto-start runs, default `sentinel` from `PATH`. It is one program path, with no arguments, on every system (`uv run sentinel` does not work); a path with a space is fine. Set it to the Rust binary to auto-start that one.
 - `SENTINEL_CONFIG`: passed as `--config <path>` before `start`. On Windows auto-start goes through `cmd.exe`; this and `SENTINEL_COMMAND` are quoted there when they hold a space or a character `cmd.exe` acts on, but `%NAME%` still expands, so keep `%` out of both ([details](python-and-rust.md#programs-they-run)).
 - `SENTINEL_TIMEOUT_MS`: how long each request to the server may take before the extension gives up and fails open, default 3000
 
 ## Things to know
 
 - Auto-start polls `/health` for up to 5 s. The Rust server answered within about 0.1 s on an M3 Pro and the Python server within about 1.3 s. Until 2026-12-12 the extension waited a fixed 0.8 s, which was too short for Python: the session began without its own chain and the first calls failed open.
-- An auto-started server keeps running after pi exits. Stop it with `sentinel stop`.
+- An auto-started server keeps running after pi exits, however pi ends: it runs in its own process group, so a signal that ends pi, SIGKILL or (macOS) SIGEMT included, which Node cannot catch, does not reach it. Stop it with `sentinel stop`. A pi ended during auto-start's wait leaves `start`'s error file in the temp directory.
 - Python and Rust both install a command named `sentinel`. Whichever comes first on `PATH` is the one auto-start runs, unless `SENTINEL_COMMAND` says otherwise.
 
 ## Checked end to end

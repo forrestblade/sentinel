@@ -106,7 +106,7 @@ async def handle_session(request: web.Request) -> web.Response:
     """Start or resume a receipt log for an agent session."""
     try:
         body = await request.json()
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
         return web.json_response({"error": "Invalid JSON"}, status=400)
 
     session_key = body.get("session_id") or body.get("session_file")
@@ -125,7 +125,7 @@ async def handle_session_end(request: web.Request) -> web.Response:
     """End the active receipt log for an agent session."""
     try:
         body = await request.json()
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
         return web.json_response({"error": "Invalid JSON"}, status=400)
 
     state = request.app[STATE]
@@ -165,7 +165,7 @@ async def handle_gate(request: web.Request) -> web.Response:
 
     try:
         body = await request.json()
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
         return web.json_response({"error": "Invalid JSON"}, status=400)
 
     tool_name = body.get("tool_name", "")
@@ -203,7 +203,7 @@ async def handle_receipt(request: web.Request) -> web.Response:
 
     try:
         body = await request.json()
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
         return web.json_response({"error": "Invalid JSON"}, status=400)
 
     tool_name = body.get("tool_name", "")
@@ -229,7 +229,7 @@ async def handle_transition(request: web.Request) -> web.Response:
 
     try:
         body = await request.json()
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
         return web.json_response({"error": "Invalid JSON"}, status=400)
 
     to_state = body.get("to_state")
@@ -293,7 +293,7 @@ def remove_pid(data_dir: Path) -> None:
     start may have written its own since."""
     pid_path = data_dir / "sentinel.pid"
     try:
-        if pid_path.read_text().strip() == str(os.getpid()):
+        if pid_path.read_bytes().strip() == str(os.getpid()).encode():
             pid_path.unlink()
     except FileNotFoundError:
         pass

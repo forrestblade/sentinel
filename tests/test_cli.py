@@ -613,6 +613,58 @@ def test_daemon_start_returns_once_the_server_answers(tmp_path):
     assert not (data / "sentinel.pid").exists()
 
 
+def _serving(proc, port, pid_path, timeout=30):
+    """Whether `proc`'s server writes its PID file and takes connections."""
+    import socket
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and proc.poll() is None:
+        if pid_path.exists() and pid_path.read_text().strip() == str(proc.pid):
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                return True
+            except OSError:
+                pass
+        time.sleep(0.1)
+    return False
+
+
+@posix_only
+@pytest.mark.parametrize("name", ["SIGHUP", "SIGKILL", "SIGEMT"])
+def test_a_server_ended_by_a_signal_it_does_not_handle_leaves_a_stale_pid_file(tmp_path, name):
+    """SIGHUP (its terminal closed), SIGKILL and, where it exists (macOS),
+    SIGEMT end the server on the spot, PID file in place; Node cannot handle
+    SIGEMT at all. Status calls the file stale and the next start replaces it."""
+    if not hasattr(signal, name):
+        pytest.skip(f"no {name} here")
+    number = getattr(signal, name)
+    port = _free_port()
+    config, data = _initialised_on(tmp_path, port)
+    pid_path = data / "sentinel.pid"
+    command = [sys.executable, "-m", "sentinel.cli", "--config", str(config), "start"]
+    quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    # A suite started under nohup hands "ignore SIGHUP" down to its children;
+    # the server must start with the default, or it never ends.
+    default_hup = {"preexec_fn": lambda: signal.signal(signal.SIGHUP, signal.SIG_DFL)}
+    first = subprocess.Popen(command, **quiet, **default_hup)
+    second = None
+    try:
+        assert _serving(first, port, pid_path)
+        os.kill(first.pid, number)
+        assert first.wait(timeout=30) == -number
+        assert pid_path.read_text().strip() == str(first.pid), (
+            f"the server removed its PID file; if it handles {name} now, test it with SIGTERM")
+        status = _run("--config", str(config), "status")
+        assert "Server: not running (stale PID)" in status.output, status.output
+        second = subprocess.Popen(command, **quiet)
+        assert _serving(second, port, pid_path), "the next start did not replace the PID file"
+    finally:
+        for proc in (first, second):
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=30)
+
+
 def _child_ended(pid, timeout):
     """Whether our child `pid` has exited, reaping it, within `timeout` s.
     Windows has no waitpid by PID; there the CLI's own check answers."""

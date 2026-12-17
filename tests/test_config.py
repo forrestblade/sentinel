@@ -123,6 +123,25 @@ def test_invalid_regex_in_allowed_tools(tmp_path):
         load_config(config_file)
 
 
+@pytest.mark.parametrize("pattern", ["[[a]", "[a&&b]", "[a~~b]", "[a||b]"])
+def test_regex_that_python_warns_about_is_refused(tmp_path, pattern):
+    """re.compile takes `[[a]` with a FutureWarning ("Possible nested set");
+    the Rust CLI refuses it, so this one does too. Python also warns about
+    the other three (the meaning of such a set will change in a later
+    Python), so they are refused as well; `[a||b]` reads the same in both
+    today. The warning must not escape as an error either (pytest runs with
+    filterwarnings = error)."""
+    config_file = tmp_path / "bad.yaml"
+    config_file.write_text(yaml.dump({
+        "fsm": {
+            "initial_state": "a",
+            "states": {"a": {"description": "x", "allowed_tools": [pattern]}},
+        }
+    }))
+    with pytest.raises(ConfigError, match="regex"):
+        load_config(config_file)
+
+
 def test_invalid_regex_in_guard(tmp_path):
     config_file = tmp_path / "bad.yaml"
     config_file.write_text(yaml.dump({

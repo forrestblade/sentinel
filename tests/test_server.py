@@ -1,6 +1,7 @@
 """Tests for the sentinel HTTP server."""
 
 import json
+import os
 
 import pytest
 import yaml
@@ -9,7 +10,7 @@ from aiohttp.test_utils import AioHTTPTestCase, unittest_run_loop
 
 from sentinel.config import load_config
 from sentinel.crypto import generate_keypair
-from sentinel.server import create_app
+from sentinel.server import create_app, remove_pid
 from tests.conftest import SAMPLE_CONFIG
 
 
@@ -105,6 +106,21 @@ async def test_session_missing_key(aiohttp_client, sentinel_app):
     client = await aiohttp_client(sentinel_app)
     resp = await client.post("/session", json={})
     assert resp.status == 400
+
+
+@pytest.mark.parametrize("path", ["/session", "/session/end", "/gate", "/receipt", "/transition"])
+async def test_post_routes_refuse_a_body_nested_past_the_recursion_limit(
+    aiohttp_client, sentinel_app, path
+):
+    """json.loads raises RecursionError on this body, not JSONDecodeError; the
+    Rust server answers 400 (tests/server.rs), so must this one."""
+    client = await aiohttp_client(sentinel_app)
+    body = b"[" * 100_000 + b"]" * 100_000
+    resp = await client.post(path, data=body, headers={"Content-Type": "application/json"})
+    assert resp.status == 400
+    assert (await resp.json()) == {"error": "Invalid JSON"}
+    # the server still answers afterwards
+    assert (await client.get("/health")).status == 200
 
 
 async def test_state(aiohttp_client, sentinel_app):
@@ -232,3 +248,16 @@ async def test_full_flow(aiohttp_client, sentinel_app):
     # Verify chain grew
     health = await (await client.get("/health")).json()
     assert health["chain_length"] == 2  # gate + receipt
+
+
+def test_remove_pid_leaves_a_pid_file_that_is_not_text(tmp_path):
+    """Shutdown must not crash on a PID file that is not UTF-8 (the Rust
+    server leaves it too); a file holding our own PID is removed."""
+    pid_file = tmp_path / "sentinel.pid"
+    pid_file.write_bytes(b"\xff\xfe")
+    remove_pid(tmp_path)
+    assert pid_file.read_bytes() == b"\xff\xfe"
+
+    pid_file.write_text(str(os.getpid()))
+    remove_pid(tmp_path)
+    assert not pid_file.exists()
