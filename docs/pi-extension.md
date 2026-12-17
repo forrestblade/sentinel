@@ -93,7 +93,7 @@ On 2026-12-12 both servers ran under pi 1.10 with this extension loaded through 
 - Python server started beforehand, five-state config, prompt "plan the approach, no code yet", model calls `write`: `transition → planning`, `gate_deny write`, `transition → idle`; the file was not written and the model got the deny reason as the tool result.
 - Rust server, ten-state config, same prompt and `write`: `transition → planning`, `transition → writing`, `gate_allow write`, `post_receipt write`; the file was written.
 
-Not checked: the interactive TUI (status line, widget and the three commands), and Windows.
+Not checked: the interactive TUI (status line, widget and the three commands), and Windows, where CI has a leg that has not run yet.
 
 ## Tests
 
