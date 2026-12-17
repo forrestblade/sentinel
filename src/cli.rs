@@ -319,14 +319,12 @@ fn stop(config_path: PathBuf) -> Result<(), String> {
     let config = load_config(&config_path).map_err(|error| error.to_string())?;
     let data_dir = PathBuf::from(&config.server.data_dir);
     let pid_path = data_dir.join("sentinel.pid");
-    if !pid_path.exists() {
+    let Some(text) = read_pid_file(&pid_path).map_err(|error| error.to_string())? else {
         println!("Sentinel is not running (no PID file).");
         return Ok(());
-    }
-
-    let text = pid_text(&fs::read(&pid_path).map_err(|error| error.to_string())?);
+    };
     let Some(pid) = parse_pid(&text) else {
-        fs::remove_file(&pid_path).map_err(|error| error.to_string())?;
+        remove_unless_gone(&pid_path).map_err(|error| error.to_string())?;
         return Err(format!(
             "Invalid PID in PID file: \"{text}\" (removed the file)"
         ));
@@ -399,7 +397,18 @@ fn wait_until_gone(pid: i32, pid_path: &std::path::Path) -> bool {
 
 /// The PID in the PID file, or None if it is not a positive integer.
 fn read_pid(pid_path: &std::path::Path) -> Option<i32> {
-    parse_pid(&pid_text(&fs::read(pid_path).ok()?))
+    parse_pid(&read_pid_file(pid_path).ok()??)
+}
+
+/// The PID file's text, or None when there is no PID file. A file that goes
+/// between a check that it exists and this read counts as none: the server
+/// removes its own file as it exits, at any moment.
+fn read_pid_file(pid_path: &std::path::Path) -> std::io::Result<Option<String>> {
+    match fs::read(pid_path) {
+        Ok(bytes) => Ok(Some(pid_text(&bytes))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// The PID file's text without the whitespace Python's `str.strip` removes:
@@ -787,8 +796,9 @@ fn status(config_path: PathBuf) -> Result<(), String> {
     let data_dir = PathBuf::from(&config.server.data_dir);
 
     let pid_path = data_dir.join("sentinel.pid");
-    if pid_path.exists() {
-        match read_pid(&pid_path).map(|pid| (pid, server_check(pid, &pid_path))) {
+    match read_pid_file(&pid_path) {
+        Ok(None) => println!("Server: not running"),
+        Ok(Some(text)) => match parse_pid(&text).map(|pid| (pid, server_check(pid, &pid_path))) {
             None => println!("Server: not running (invalid PID file)"),
             Some((pid, ServerCheck::Sentinel)) => println!(
                 "Server: running (PID {pid}) on {}:{}",
@@ -799,9 +809,9 @@ fn status(config_path: PathBuf) -> Result<(), String> {
                 describe(&program)
             ),
             Some((_, ServerCheck::Gone)) => println!("Server: not running (stale PID)"),
-        }
-    } else {
-        println!("Server: not running");
+        },
+        // As before: a PID file that cannot be read holds no valid PID.
+        Err(_) => println!("Server: not running (invalid PID file)"),
     }
 
     let state_path = data_dir.join("state.json");
@@ -1103,6 +1113,19 @@ mod tests {
         let error = remove_unless_gone(dir.path()).unwrap_err();
         assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
         assert!(dir.path().exists());
+    }
+
+    /// stop's other race: the PID file goes between a check that it exists
+    /// and its read. A missing file is no PID file, not an error; others
+    /// still are.
+    #[test]
+    fn read_pid_file_takes_a_missing_file_for_none() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("sentinel.pid");
+        assert_eq!(read_pid_file(&path).unwrap(), None);
+        fs::write(&path, " 42\n").unwrap();
+        assert_eq!(read_pid_file(&path).unwrap(), Some("42".to_string()));
+        assert!(read_pid_file(dir.path()).is_err());
     }
 
     fn args(line: &[&str]) -> Vec<String> {
