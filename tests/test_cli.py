@@ -643,7 +643,10 @@ def test_a_server_ended_by_a_signal_it_does_not_handle_leaves_a_stale_pid_file(t
     pid_path = data / "sentinel.pid"
     command = [sys.executable, "-m", "sentinel.cli", "--config", str(config), "start"]
     quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
-    first = subprocess.Popen(command, **quiet)
+    # A suite started under nohup hands "ignore SIGHUP" down to its children;
+    # the server must start with the default, or it never ends.
+    default_hup = {"preexec_fn": lambda: signal.signal(signal.SIGHUP, signal.SIG_DFL)}
+    first = subprocess.Popen(command, **quiet, **default_hup)
     second = None
     try:
         assert _serving(first, port, pid_path)

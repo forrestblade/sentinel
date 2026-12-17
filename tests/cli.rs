@@ -397,12 +397,27 @@ struct Server(std::process::Child);
 
 impl Server {
     fn start(config_path: &std::path::Path) -> Self {
-        Server(
-            std::process::Command::new(assert_cmd::cargo::cargo_bin("sentinel"))
-                .args(["--config", config_path.to_str().unwrap(), "start"])
-                .spawn()
-                .unwrap(),
-        )
+        let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("sentinel"));
+        command.args(["--config", config_path.to_str().unwrap(), "start"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // A suite started under nohup passes "ignore SIGHUP" on to its
+            // children; the server must start with the default, or the
+            // signal tests below wait for a server that never ends.
+            unsafe extern "C" {
+                fn signal(sig: std::ffi::c_int, handler: usize) -> usize;
+            }
+            // SAFETY: runs between fork and exec; signal(2) only sets a
+            // disposition and allocates nothing. SIGHUP is 1 and SIG_DFL 0.
+            unsafe {
+                command.pre_exec(|| {
+                    signal(1, 0);
+                    Ok(())
+                });
+            }
+        }
+        Server(command.spawn().unwrap())
     }
 
     fn exited(&mut self) -> bool {
@@ -1524,6 +1539,7 @@ fn a_server_ended_by_a_signal_it_does_not_handle_leaves_a_stale_pid_file() {
             pid_path.exists() && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
         }));
         send_signal(pid, signal);
+        assert!(wait_until(|| server.exited()), "server still running after {name}");
         let status = server.0.wait().unwrap();
         assert_eq!(status.signal(), Some(signal), "{name}: {status:?}");
         assert_eq!(
