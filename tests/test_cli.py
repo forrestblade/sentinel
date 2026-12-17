@@ -1056,6 +1056,22 @@ def test_windows_process_check_counts_an_exited_process_as_gone(monkeypatch, han
     assert kernel32.closed == ([handle] if handle else [])
 
 
+@pytest.mark.skipif(os.name != "nt", reason="calls the real kernel32")
+def test_windows_process_check_with_the_real_kernel32():
+    """A live child is running; once it has exited it is gone, though its
+    Popen still holds a handle to it, so OpenProcess still succeeds."""
+    from sentinel.cli import _is_process_running
+
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        assert _is_process_running(proc.pid)
+    finally:
+        proc.kill()
+        proc.wait()
+    # proc still holds its handle here (until it is collected).
+    assert not _is_process_running(proc.pid)
+
+
 def test_files_the_rust_side_wrote_are_read_as_utf8_whatever_the_locale(tmp_path):
     """The Rust server writes state.json and receipts unescaped, so a state or
     tool name outside ASCII lands in them as UTF-8. Python read both in the
