@@ -356,6 +356,36 @@ async fn gate_invalid_json() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
+/// RUSTSEC-2026-0650: serde_json before 1.0.157 let a body that nests
+/// `$serde_json::private::RawValue` strings skip its depth limit of 128 and
+/// overflow the stack, which ends the whole server (any local process can
+/// post to it). Every POST route refuses such a body instead.
+#[tokio::test]
+async fn post_routes_refuse_a_body_nested_past_the_depth_limit() {
+    let mut nested = "1".to_string();
+    for _ in 0..400 {
+        let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+            .replace('\\', "\\u005c")
+            .replace('"', "\\u0022");
+        nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+    }
+    for path in ["/session", "/session/end", "/gate", "/receipt", "/transition"] {
+        let (_dir, app) = app();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(nested.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+    }
+}
+
 #[tokio::test]
 async fn full_flow() {
     let (_dir, app) = app();
