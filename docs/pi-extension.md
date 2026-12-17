@@ -75,7 +75,7 @@ The extension transitions before it asks `/gate`, so with the ten-state config e
 
 - `SENTINEL_URL`: server address, default `http://127.0.0.1:9800`
 - `SENTINEL_COMMAND`: what auto-start runs, default `sentinel` from `PATH`. Set it to the Rust binary to auto-start that one.
-- `SENTINEL_CONFIG`: passed as `--config <path>` before `start`
+- `SENTINEL_CONFIG`: passed as `--config <path>` before `start`. On Windows auto-start goes through `cmd.exe`, unquoted: a space in this or in `SENTINEL_COMMAND` splits it, and `&`, `|`, `^` and `%` in them are read by `cmd.exe` ([details](python-and-rust.md#programs-they-run)).
 - `SENTINEL_TIMEOUT_MS`: how long each request to the server may take before the extension gives up and fails open, default 3000
 
 ## Things to know
