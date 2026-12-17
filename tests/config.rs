@@ -210,6 +210,23 @@ fsm:
     );
 }
 
+/// Python refuses it too (tests/test_config.py), after its FutureWarning
+/// "Possible nested set"; `[[a]` once loaded there.
+#[test]
+fn unclosed_nested_set_in_allowed_tools_is_refused() {
+    assert_config_error_contains(
+        r#"
+fsm:
+  initial_state: "a"
+  states:
+    a:
+      description: "x"
+      allowed_tools: ["[[a]"]
+"#,
+        "regex",
+    );
+}
+
 #[test]
 fn invalid_regex_in_guard() {
     assert_config_error_contains(
