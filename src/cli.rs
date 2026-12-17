@@ -197,9 +197,8 @@ fn start(config_path: PathBuf, host: Option<String>, port: Option<u16>) -> Resul
             // It may be a server whose binary has another name: touch nothing.
             ServerCheck::Other(program) => {
                 return Err(format!(
-                    "Sentinel may already be running: PID {pid} is {}, which does not look like \
-                     a Sentinel server. Left it and the PID file alone; delete {} if no \
-                     Sentinel server is running, then start again.",
+                    "Sentinel may already be running: PID {pid} {}. Left it and the PID file \
+                     alone; delete {} if no Sentinel server is running, then start again.",
                     describe(&program),
                     pid_path.display()
                 ));
@@ -333,9 +332,8 @@ fn stop(config_path: PathBuf) -> Result<(), String> {
         // It may be a server whose binary has another name: touch nothing.
         ServerCheck::Other(program) => {
             println!(
-                "Sentinel may still be running: PID {pid} is {}, which does not look like a \
-                 Sentinel server. Left it and the PID file alone; delete {} if no Sentinel \
-                 server is running.",
+                "Sentinel may still be running: PID {pid} {}. Left it and the PID file alone; \
+                 delete {} if no Sentinel server is running.",
                 describe(&program),
                 pid_path.display()
             );
@@ -452,9 +450,21 @@ enum ServerCheck {
     /// written, so it did not write it.
     Gone,
     Sentinel,
-    /// A program that does not look like Sentinel, by name, or None when its
-    /// command line is unreadable. It may still be a renamed server.
-    Other(Option<String>),
+    /// A process that does not look like Sentinel, or one the check could
+    /// not see. It may still be a renamed server.
+    Other(Program),
+}
+
+/// What the server check saw of a process that is not plainly Sentinel's.
+#[derive(Debug, PartialEq)]
+enum Program {
+    /// Its program, by name.
+    Named(String),
+    /// A process is there, but its command line could not be read.
+    Unreadable,
+    /// The check itself failed (tasklist on Windows): there may be no
+    /// process at all.
+    Unchecked,
 }
 
 fn server_check(pid: i32, pid_path: &std::path::Path) -> ServerCheck {
@@ -469,8 +479,11 @@ fn server_check(pid: i32, pid_path: &std::path::Path) -> ServerCheck {
     }
     match process_args(pid) {
         Some(args) if is_server_command(&args) => ServerCheck::Sentinel,
-        Some(args) => ServerCheck::Other(args.first().map(|arg| program_name(arg).to_string())),
-        None => ServerCheck::Other(None),
+        Some(args) => ServerCheck::Other(match args.first() {
+            Some(arg) => Program::Named(program_name(arg).to_string()),
+            None => Program::Unreadable,
+        }),
+        None => ServerCheck::Other(Program::Unreadable),
     }
 }
 
@@ -538,10 +551,18 @@ fn linux_start_time(stat: &str, proc_stat: &str, ticks: u64) -> Option<std::time
     Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(boot) + after_boot)
 }
 
-fn describe(program: &Option<String>) -> String {
+/// What stop, start and status say after "PID <pid> ".
+fn describe(program: &Program) -> String {
     match program {
-        Some(name) => format!("\"{name}\""),
-        None => "a program whose command line could not be read".to_string(),
+        Program::Named(name) => {
+            format!("is \"{name}\", which does not look like a Sentinel server")
+        }
+        Program::Unreadable => "is a program whose command line could not be read, which does \
+                                not look like a Sentinel server"
+            .to_string(),
+        Program::Unchecked => {
+            "could not be checked (tasklist failed), so it may be a Sentinel server".to_string()
+        }
     }
 }
 
@@ -765,8 +786,8 @@ fn windows_server_check(process: WindowsProcess) -> ServerCheck {
     match process {
         WindowsProcess::NoProcess => ServerCheck::Gone,
         WindowsProcess::Image(image) if is_server_image(&image) => ServerCheck::Sentinel,
-        WindowsProcess::Image(image) => ServerCheck::Other(Some(image)),
-        WindowsProcess::Unknown => ServerCheck::Other(None),
+        WindowsProcess::Image(image) => ServerCheck::Other(Program::Named(image)),
+        WindowsProcess::Unknown => ServerCheck::Other(Program::Unchecked),
     }
 }
 
@@ -790,10 +811,16 @@ fn is_server_image(image: &str) -> bool {
     ) || is_python(image)
 }
 
+/// Whether tasklist's answer leaves a process with the PID: only a run that
+/// succeeds without listing it says there is none.
+fn windows_process_running(process: &WindowsProcess) -> bool {
+    *process != WindowsProcess::NoProcess
+}
+
 /// Whether a process with this PID exists, as the Python CLI checks it.
 fn is_process_running(pid: i32) -> bool {
     if cfg!(windows) {
-        return windows_process(pid) != WindowsProcess::NoProcess;
+        return windows_process_running(&windows_process(pid));
     }
     let pid = pid.to_string();
     let output = std::process::Command::new("kill")
@@ -897,10 +924,9 @@ fn status(config_path: PathBuf) -> Result<(), String> {
                 "Server: running (PID {pid}) on {}:{}",
                 config.server.host, config.server.port
             ),
-            Some((pid, ServerCheck::Other(program))) => println!(
-                "Server: unknown (PID {pid} is {}, which does not look like a Sentinel server)",
-                describe(&program)
-            ),
+            Some((pid, ServerCheck::Other(program))) => {
+                println!("Server: unknown (PID {pid} {})", describe(&program))
+            }
             Some((_, ServerCheck::Gone)) => println!("Server: not running (stale PID)"),
         },
         // As before: a PID file that cannot be read holds no valid PID.
@@ -1304,12 +1330,43 @@ mod tests {
         ));
         assert!(matches!(
             windows_server_check(WindowsProcess::Image("notepad.exe".to_string())),
-            ServerCheck::Other(Some(ref image)) if image == "notepad.exe"
+            ServerCheck::Other(Program::Named(ref image)) if image == "notepad.exe"
         ));
         assert!(matches!(
             windows_server_check(WindowsProcess::Unknown),
-            ServerCheck::Other(None)
+            ServerCheck::Other(Program::Unchecked)
         ));
+    }
+
+    /// is_process_running on Windows: only a tasklist run that succeeds
+    /// without listing the PID says no process has it.
+    #[test]
+    fn windows_process_running_counts_only_no_process_as_gone() {
+        assert!(!windows_process_running(&WindowsProcess::NoProcess));
+        assert!(windows_process_running(&WindowsProcess::Image(
+            "notepad.exe".to_string()
+        )));
+        assert!(windows_process_running(&WindowsProcess::Unknown));
+    }
+
+    /// What stop, start and status say about a PID that is not Sentinel's.
+    /// When tasklist fails there may be no process at all: no talk of a
+    /// command line.
+    #[test]
+    fn describe_says_what_was_and_was_not_seen() {
+        assert_eq!(
+            describe(&Program::Named("notepad.exe".to_string())),
+            "is \"notepad.exe\", which does not look like a Sentinel server"
+        );
+        assert_eq!(
+            describe(&Program::Unreadable),
+            "is a program whose command line could not be read, which does not look like \
+             a Sentinel server"
+        );
+        assert_eq!(
+            describe(&Program::Unchecked),
+            "could not be checked (tasklist failed), so it may be a Sentinel server"
+        );
     }
 
     /// The images a server runs as on Windows: the Rust binary, or Python's
@@ -1545,7 +1602,7 @@ mod tests {
         assert_eq!(waited, 0, "{}", std::io::Error::last_os_error());
         let check = server_check(pid, std::path::Path::new("/nonexistent/sentinel.pid"));
         let _ = child.wait();
-        assert!(matches!(check, ServerCheck::Other(None)));
+        assert!(matches!(check, ServerCheck::Other(Program::Unreadable)));
     }
 
     /// The arguments of a live process come back whole, spaces and all;
