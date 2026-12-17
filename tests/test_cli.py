@@ -1118,6 +1118,8 @@ def _fake_windows(monkeypatch, kernel32):
     ("C:\\Program Files\\sentinel\\sentinel.exe", "sentinel"),
     ("C:\\Python313\\python.exe", "sentinel"),
     ("C:\\Windows\\notepad.exe", '"notepad.exe"'),
+    # pythonw runs GUI programs too; a server started under it is left alone.
+    ("C:\\Python313\\pythonw.exe", '"pythonw.exe"'),
     ("C:\\x\\sentinel-server.exe", '"sentinel-server.exe"'),
     (None, "a program whose command line could not be read"),
 ])
