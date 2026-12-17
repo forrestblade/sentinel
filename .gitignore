@@ -5,6 +5,7 @@ __pycache__/
 dist/
 build/
 .pytest_cache/
+.hypothesis/
 .eggs/
 *.egg
 target/
@@ -23,3 +24,6 @@ data/
 .vscode/
 *.swp
 *.swo
+
+# pi extension dev dependencies
+node_modules/

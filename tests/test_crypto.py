@@ -73,3 +73,35 @@ def test_sha256_deterministic():
 
 def test_sha256_different_inputs():
     assert sha256_hex(b"a") != sha256_hex(b"b")
+
+
+def _with_char(text: str, i: int, char: str) -> str:
+    return text[:i] + char + text[i + 1:]
+
+
+def test_verify_rejects_signature_text_that_only_decodes_alike():
+    """A 64-byte signature is 86 base64 characters and '=='. The last
+    character carries 2 bits; the other 4 must be zero. Lax decoding ignored
+    them, and also skipped characters outside the alphabet, so other texts
+    passed as the same signature."""
+    priv, pub, _ = _keys()
+    data = b"receipt"
+    signature = sign(priv, data)
+    last = signature[85]
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    same_top_bits = alphabet[alphabet.index(last) | 0b1111]
+    assert same_top_bits != last
+    for changed in (
+        _with_char(signature, 85, same_top_bits),  # nonzero padding bits
+        signature[:10] + "!" + signature[10:],     # a character outside the alphabet
+        signature + "\n",                          # trailing whitespace
+        signature.rstrip("="),                     # padding dropped
+    ):
+        assert not verify(pub, data, changed), changed
+    assert verify(pub, data, signature)
+
+
+def _keys():
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    priv = Ed25519PrivateKey.from_private_bytes(bytes(32))
+    return priv, priv.public_key(), None

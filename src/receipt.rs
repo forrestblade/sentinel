@@ -55,6 +55,18 @@ impl fmt::Display for ReceiptError {
 
 impl Error for ReceiptError {}
 
+/// The result of checking a chain file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChainCheck {
+    pub valid: bool,
+    /// The seq of the last receipt that verified, -1 if none did.
+    pub last_seq: i64,
+    pub message: String,
+    /// How many receipts verified before the end or the first failure.
+    /// Counted line by line, so it does not depend on the seq values.
+    pub checked: u64,
+}
+
 pub struct ReceiptChain {
     chain_path: PathBuf,
     private_key: PrivateKey,
@@ -136,19 +148,43 @@ impl ReceiptChain {
     }
 
     pub fn verify_chain(&self) -> (bool, i64, String) {
+        let check = self.check_chain();
+        (check.valid, check.last_seq, check.message)
+    }
+
+    pub fn check_chain(&self) -> ChainCheck {
+        let fail = |last_seq: i64, checked: u64, message: String| ChainCheck {
+            valid: false,
+            last_seq,
+            message,
+            checked,
+        };
         if !self.chain_path.exists() {
-            return (true, -1, "Empty chain".to_string());
+            return ChainCheck {
+                valid: true,
+                last_seq: -1,
+                message: "Empty chain".to_string(),
+                checked: 0,
+            };
         }
 
-        let text = match fs::read_to_string(&self.chain_path) {
-            Ok(text) => text,
-            Err(error) => return (false, -1, format!("Failed to read chain: {error}")),
+        let bytes = match fs::read(&self.chain_path) {
+            Ok(bytes) => bytes,
+            Err(error) => return fail(-1, 0, format!("Failed to read chain: {error}")),
         };
 
         let mut expected_prev = sha256_hex(GENESIS_SEED.as_bytes());
         let mut last_valid = -1;
+        let mut checked = 0;
 
-        for (line_num, line) in text.lines().enumerate() {
+        for (line_num, line) in raw_lines(&bytes).enumerate() {
+            let Ok(line) = std::str::from_utf8(line) else {
+                return fail(
+                    last_valid,
+                    checked,
+                    format!("Line {line_num}: invalid UTF-8"),
+                );
+            };
             let line = line.trim();
             if line.is_empty() {
                 continue;
@@ -157,41 +193,47 @@ impl ReceiptChain {
             let receipt = match serde_json::from_str::<Receipt>(line) {
                 Ok(receipt) => receipt,
                 Err(error) => {
-                    return (
-                        false,
+                    return fail(
                         last_valid,
+                        checked,
                         format!("Line {line_num}: invalid JSON: {error}"),
                     );
                 }
             };
 
             if receipt.prev_hash != expected_prev {
-                return (
-                    false,
+                return fail(
                     last_valid,
+                    checked,
                     format!(
                         "Seq {}: hash chain broken. Expected prev_hash={}..., got {}...",
                         receipt.seq,
-                        &expected_prev[..expected_prev.len().min(16)],
-                        &receipt.prev_hash[..receipt.prev_hash.len().min(16)]
+                        first_chars(&expected_prev, 16),
+                        first_chars(&receipt.prev_hash, 16)
                     ),
                 );
             }
 
             let canonical = receipt.canonical_bytes();
             if !verify(&self.public_key, &canonical, &receipt.signature) {
-                return (
-                    false,
+                return fail(
                     last_valid,
+                    checked,
                     format!("Seq {}: invalid signature", receipt.seq),
                 );
             }
 
             expected_prev = sha256_hex(&canonical);
             last_valid = receipt.seq;
+            checked += 1;
         }
 
-        (true, last_valid, "Chain valid".to_string())
+        ChainCheck {
+            valid: true,
+            last_seq: last_valid,
+            message: "Chain valid".to_string(),
+            checked,
+        }
     }
 
     pub fn get_receipts(
@@ -201,12 +243,14 @@ impl ReceiptChain {
         event: Option<&str>,
         limit: Option<usize>,
     ) -> Vec<Receipt> {
-        let Ok(text) = fs::read_to_string(&self.chain_path) else {
+        let Ok(bytes) = fs::read(&self.chain_path) else {
             return Vec::new();
         };
 
-        let mut receipts = text
-            .lines()
+        // A line that is not a receipt (cut off by a crash, damaged, not UTF-8)
+        // is skipped; the others are still listed.
+        let mut receipts = raw_lines(&bytes)
+            .filter_map(|line| std::str::from_utf8(line).ok())
             .filter_map(|line| serde_json::from_str::<Receipt>(line.trim()).ok())
             .filter(|receipt| tool_name.is_none_or(|tool_name| receipt.tool_name == tool_name))
             .filter(|receipt| state.is_none_or(|state| receipt.state == state))
@@ -225,18 +269,38 @@ impl ReceiptChain {
     }
 
     fn load_tail(&mut self) -> Result<(), ReceiptError> {
-        let text = fs::read_to_string(&self.chain_path)
+        let bytes = fs::read(&self.chain_path)
             .map_err(|error| ReceiptError::new(format!("Failed to read chain: {error}")))?;
-        let Some(last_line) = text.lines().rev().find(|line| !line.trim().is_empty()) else {
+        let Some(last_line) = raw_lines(&bytes)
+            .rev()
+            .find(|line| !String::from_utf8_lossy(line).trim().is_empty())
+        else {
             return Ok(());
         };
-        let last = serde_json::from_str::<Receipt>(last_line)
+        let last = serde_json::from_slice::<Receipt>(last_line)
             .map_err(|error| ReceiptError::new(format!("Failed to parse receipt tail: {error}")))?;
 
-        self.seq = last.seq + 1;
+        self.seq = last.seq.checked_add(1).ok_or_else(|| {
+            ReceiptError::new(format!(
+                "Failed to parse receipt tail: seq {} leaves no room for another receipt",
+                last.seq
+            ))
+        })?;
         self.prev_hash = sha256_hex(&last.canonical_bytes());
         Ok(())
     }
+}
+
+/// The file's lines as bytes, so one line that is not valid UTF-8 (a write cut
+/// off inside a multi-byte character) does not make the whole file unreadable.
+fn raw_lines(bytes: &[u8]) -> impl DoubleEndedIterator<Item = &[u8]> {
+    bytes.split(|byte| *byte == b'\n')
+}
+
+/// The first `count` characters of `text`, as Python's `text[:count]` gives them.
+/// Slicing by bytes would panic inside a multi-byte character.
+fn first_chars(text: &str, count: usize) -> String {
+    text.chars().take(count).collect()
 }
 
 fn canonical_json(value: &Value) -> Result<Vec<u8>, ReceiptError> {

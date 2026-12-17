@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from sentinel.receipt import Receipt, ReceiptChain
 
 
@@ -163,3 +165,175 @@ def test_output_hash_none_for_gate_events(key_pair, data_dir):
     chain = ReceiptChain(data_dir / "receipts.jsonl", priv, pub)
     receipt = chain.append("read", {"path": "/test"}, None, "idle", "gate_allow")
     assert receipt.tool_output_hash is None
+
+
+# Lines a crash, a disk error or a hand edit can leave in a chain. Each of
+# these used to raise from verify_chain or get_receipts (JSONDecodeError,
+# UnicodeDecodeError, TypeError, KeyError, RecursionError) instead of being
+# reported or skipped.
+BAD_LINES = [
+    b'{"seq": 0, "tool_na',                       # cut off mid-write
+    b"\x80\x81",                                  # not UTF-8
+    b"null",
+    b"[1, 2]",
+    b"{}",
+    b'{"id": "x"}',                                # fields missing
+    b"[" * 100_000 + b"]" * 100_000,              # nested past the recursion limit
+]
+
+
+def _receipt_with(**fields) -> bytes:
+    base = {
+        "id": "x", "seq": 0, "timestamp": 0.0, "tool_name": "read",
+        "tool_input_hash": "", "tool_output_hash": None, "state": "idle",
+        "prev_hash": "", "event": "gate_allow", "signature": "",
+    }
+    return json.dumps({**base, **fields}).encode()
+
+
+BAD_LINES += [
+    _receipt_with(prev_hash=None),                  # prev_hash[:16] on None
+    _receipt_with(seq="0"),
+    _receipt_with(extra="field"),                  # unknown fields are ignored, as in Rust
+]
+
+
+@pytest.mark.parametrize("bad", BAD_LINES, ids=range(len(BAD_LINES)))
+@pytest.mark.parametrize("position", ["first", "middle", "last"])
+def test_bad_line_is_reported_not_raised(key_pair, data_dir, bad, position):
+    priv, pub, _ = key_pair
+    path = data_dir / "receipts.jsonl"
+    chain = ReceiptChain(path, priv, pub)
+    chain.append("read", {"a": 1}, None, "idle", "gate_allow")
+    chain.append("write", {"b": 2}, None, "idle", "gate_allow")
+    lines = path.read_bytes().split(b"\n")[:-1]
+    at = {"first": 0, "middle": 1, "last": len(lines)}[position]
+    lines.insert(at, bad)
+    path.write_bytes(b"\n".join(lines) + b"\n")
+
+    valid, last_seq, msg = chain.verify_chain()
+    assert not valid
+    assert last_seq == at - 1
+    assert msg.startswith((f"Line {at}:", "Seq "))
+    good = [r.tool_name for r in chain.get_receipts()]
+    assert "read" in good and "write" in good
+
+    if position != "last":
+        assert ReceiptChain(path, priv, pub).length == 2
+    elif b"extra" in bad:
+        assert ReceiptChain(path, priv, pub).length == 1  # its own seq 0, plus one
+    else:
+        with pytest.raises(ValueError, match="receipt tail"):
+            ReceiptChain(path, priv, pub)
+
+
+def _chain_with_first_line(key_pair, data_dir, edit):
+    priv, pub, _ = key_pair
+    path = data_dir / "receipts.jsonl"
+    chain = ReceiptChain(path, priv, pub)
+    chain.append("read", {"a": 1}, None, "idle", "gate_allow")
+    chain.append("write", {"b": 2}, None, "idle", "gate_allow")
+    lines = path.read_text().splitlines()
+    lines[0] = edit(lines[0])
+    path.write_text("\n".join(lines) + "\n")
+    return chain
+
+
+@pytest.mark.parametrize("field", ["tool_name", "seq", "signature"])
+def test_duplicate_field_is_rejected(key_pair, data_dir, field):
+    """A planted duplicate of a receipt field must not verify (json.loads keeps
+    the last value, so the first could say anything); Rust rejects it too."""
+    planted = json.dumps({field: "rm_rf_everything"})[1:-1]
+    chain = _chain_with_first_line(key_pair, data_dir, lambda line: "{" + planted + "," + line[1:])
+    valid, last_seq, msg = chain.verify_chain()
+    assert not valid
+    assert last_seq == -1
+    assert msg == f"Line 0: invalid JSON: duplicate field '{field}'"
+    assert [r.seq for r in chain.get_receipts()] == [1]
+
+
+def test_duplicate_unknown_field_is_ignored(key_pair, data_dir):
+    """Unknown fields are ignored, repeated or not, as the Rust reader does."""
+    chain = _chain_with_first_line(key_pair, data_dir, lambda line: '{"x":1,"x":{"y":1,"y":2},' + line[1:])
+    assert chain.verify_chain() == (True, 1, "Chain valid")
+
+
+def _signed_lines(private_key, seqs: list[int]) -> str:
+    """Signed receipts with the given seq values, linked as the server links
+    them. The seq field is signed but not checked against the line's position."""
+    from sentinel.crypto import sha256_hex, sign
+
+    prev_hash = sha256_hex(b"sentinel:genesis")
+    lines = []
+    for index, seq in enumerate(seqs):
+        receipt = Receipt(
+            id=f"id-{index}", seq=seq, timestamp=1.5, tool_name="read",
+            tool_input_hash="00", tool_output_hash=None, state="idle",
+            prev_hash=prev_hash, event="gate_allow", signature="",
+        )
+        receipt = Receipt(**{**receipt.to_dict(), "signature": sign(private_key, receipt.canonical_bytes())})
+        prev_hash = sha256_hex(receipt.canonical_bytes())
+        lines.append(json.dumps(receipt.to_dict(), separators=(",", ":")) + "\n")
+    return "".join(lines)
+
+
+def test_check_chain_counts_lines_not_seq_values(key_pair, data_dir):
+    priv, pub, _ = key_pair
+    path = data_dir / "receipts.jsonl"
+    path.write_text(_signed_lines(priv, [7, 7, 100]))
+    chain = ReceiptChain(path, priv, pub)
+
+    check = chain.check_chain()
+    assert check.valid, check.message
+    assert check.checked == 3
+    assert check.last_seq == 100
+    assert chain.length == 101
+
+
+def test_check_chain_counts_only_receipts_before_the_break(key_pair, data_dir):
+    priv, pub, _ = key_pair
+    path = data_dir / "receipts.jsonl"
+    chain = ReceiptChain(path, priv, pub)
+    for tool in ("read", "write", "bash"):
+        chain.append(tool, {}, None, "idle", "gate_allow")
+    path.write_text("\n" + path.read_text().replace('"write"', '"rm"', 1))
+
+    check = chain.check_chain()
+    assert not check.valid
+    assert check.checked == 1
+    assert check.last_seq == 0
+
+
+def test_check_chain_on_a_missing_or_blank_file_checks_nothing(key_pair, data_dir):
+    priv, pub, _ = key_pair
+    path = data_dir / "receipts.jsonl"
+    chain = ReceiptChain(path, priv, pub)
+    assert chain.check_chain().checked == 0
+    path.write_text("\n\n")
+    check = chain.check_chain()
+    assert check.valid
+    assert check.checked == 0
+
+
+def _rust_ascii_escape(c: str) -> str:
+    """JSON text for one ASCII character the way serde_json writes it."""
+    short = {'"': '\\"', "\\": "\\\\", "\n": "\\n", "\r": "\\r", "\t": "\\t", "\b": "\\b", "\f": "\\f"}
+    if c in short:
+        return short[c]
+    if ord(c) < 0x20:
+        return f"\\u{ord(c):04x}"
+    return c
+
+
+def test_canonical_json_agrees_with_rust_for_ascii_except_del():
+    """Python escapes DEL, Rust writes it raw; every other ASCII character is
+    written alike (docs/python-and-rust.md; tests/receipt.rs pins the Rust side)."""
+    for code in range(0x80):
+        c = chr(code)
+        python = json.dumps(c, separators=(",", ":"))
+        rust = f'"{_rust_ascii_escape(c)}"'
+        if c == "\x7f":
+            assert python == '"\\u007f"'
+            assert python != rust
+        else:
+            assert python == rust, hex(code)

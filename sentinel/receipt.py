@@ -22,6 +22,10 @@ from sentinel.uuid7 import uuid7
 GENESIS_SEED = "sentinel:genesis"
 
 
+class ChainError(ValueError):
+    """A chain file that cannot be opened for appending (its last line is not a receipt)."""
+
+
 @dataclass(frozen=True)
 class Receipt:
     id: str
@@ -60,9 +64,90 @@ class Receipt:
         return json.dumps(d, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
+_STR = (str,)
+_FIELD_TYPES: dict[str, tuple[type, ...]] = {
+    "id": _STR,
+    "seq": (int,),
+    "timestamp": (int, float),
+    "tool_name": _STR,
+    "tool_input_hash": _STR,
+    "tool_output_hash": (str, type(None)),
+    "state": _STR,
+    "prev_hash": _STR,
+    "event": _STR,
+    "signature": _STR,
+}
+
+
+class _Object(dict):
+    """A JSON object that remembers which keys appeared more than once."""
+
+    repeated: set[str]
+
+
+def _object_with_repeats(pairs: list[tuple[str, object]]) -> _Object:
+    obj = _Object()
+    obj.repeated = set()
+    for key, value in pairs:
+        if key in obj:
+            obj.repeated.add(key)
+        obj[key] = value
+    return obj
+
+
+def parse_receipt(line: str) -> Receipt:
+    """Parse one chain line into a Receipt.
+
+    Raises ValueError (JSONDecodeError for bad JSON) for anything that is not a
+    receipt: wrong JSON, a receipt field given twice, missing fields or fields
+    of the wrong type. Unknown fields are ignored, repeated or not, as the Rust
+    reader does.
+    """
+    try:
+        data = json.loads(line, object_pairs_hook=_object_with_repeats)
+    except RecursionError as e:
+        raise ValueError("JSON nested too deeply") from e
+    if not isinstance(data, dict):
+        raise ValueError(f"expected a JSON object, got {type(data).__name__}")
+    for name in _FIELD_TYPES:
+        if name in data.repeated:
+            # json.loads would keep the last value, so the first could say
+            # anything and still verify.
+            raise ValueError(f"duplicate field '{name}'")
+    fields = {}
+    for name, types in _FIELD_TYPES.items():
+        if name not in data:
+            raise ValueError(f"missing field '{name}'")
+        value = data[name]
+        if isinstance(value, bool) or not isinstance(value, types):
+            kind = "dict" if isinstance(value, dict) else type(value).__name__
+            raise ValueError(f"field '{name}' has the wrong type ({kind})")
+        fields[name] = value
+    return Receipt(**fields)
+
+
+def _lines(path: Path) -> list[bytes]:
+    """The file's lines as bytes, split on newline only, as the Rust reader
+    does, so one damaged line does not make the rest unreadable."""
+    return path.read_bytes().split(b"\n")
+
+
 def _canonical_json(obj: object) -> bytes:
     """Canonical JSON encoding for hashing tool inputs/outputs."""
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+
+
+@dataclass(frozen=True)
+class ChainCheck:
+    """The result of checking a chain file."""
+
+    valid: bool
+    last_seq: int
+    """The seq of the last receipt that verified, -1 if none did."""
+    message: str
+    checked: int
+    """How many receipts verified before the end or the first failure.
+    Counted line by line, so it does not depend on the seq values."""
 
 
 class ReceiptChain:
@@ -84,18 +169,17 @@ class ReceiptChain:
 
     def _load_tail(self) -> None:
         """Load the last receipt to get seq and prev_hash."""
-        last_line = None
-        with open(self._chain_path, "r") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    last_line = line
-        if last_line:
-            last = json.loads(last_line)
-            self._seq = last["seq"] + 1
-            self._prev_hash = sha256_hex(
-                Receipt.from_dict(last).canonical_bytes()
-            )
+        for raw in reversed(_lines(self._chain_path)):
+            line = raw.decode("utf-8", "replace").strip()
+            if not line:
+                continue
+            try:
+                last = parse_receipt(raw.decode("utf-8"))
+            except ValueError as e:
+                raise ChainError(f"Failed to parse receipt tail: {e}") from e
+            self._seq = last.seq + 1
+            self._prev_hash = sha256_hex(last.canonical_bytes())
+            return
 
     def append(
         self,
@@ -148,42 +232,54 @@ class ReceiptChain:
 
         Returns (valid, last_valid_seq, error_message).
         """
+        check = self.check_chain()
+        return check.valid, check.last_seq, check.message
+
+    def check_chain(self) -> ChainCheck:
+        """Verify the entire receipt chain and count the receipts checked."""
         if not self._chain_path.exists():
-            return True, -1, "Empty chain"
+            return ChainCheck(True, -1, "Empty chain", 0)
 
         expected_prev = sha256_hex(GENESIS_SEED.encode("utf-8"))
         last_valid = -1
+        checked = 0
 
-        with open(self._chain_path, "r") as f:
-            for line_num, line in enumerate(f):
-                line = line.strip()
-                if not line:
-                    continue
+        try:
+            lines = _lines(self._chain_path)
+        except OSError as e:
+            return ChainCheck(False, -1, f"Failed to read chain: {e}", 0)
 
-                try:
-                    data = json.loads(line)
-                except json.JSONDecodeError as e:
-                    return False, last_valid, f"Line {line_num}: invalid JSON: {e}"
+        for line_num, raw in enumerate(lines):
+            try:
+                line = raw.decode("utf-8").strip()
+            except UnicodeDecodeError:
+                return ChainCheck(False, last_valid, f"Line {line_num}: invalid UTF-8", checked)
+            if not line:
+                continue
 
-                receipt = Receipt.from_dict(data)
+            try:
+                receipt = parse_receipt(line)
+            except ValueError as e:
+                return ChainCheck(False, last_valid, f"Line {line_num}: invalid JSON: {e}", checked)
 
-                # Verify hash chain
-                if receipt.prev_hash != expected_prev:
-                    return False, last_valid, (
-                        f"Seq {receipt.seq}: hash chain broken. "
-                        f"Expected prev_hash={expected_prev[:16]}..., "
-                        f"got {receipt.prev_hash[:16]}..."
-                    )
+            # Verify hash chain
+            if receipt.prev_hash != expected_prev:
+                return ChainCheck(False, last_valid, (
+                    f"Seq {receipt.seq}: hash chain broken. "
+                    f"Expected prev_hash={expected_prev[:16]}..., "
+                    f"got {receipt.prev_hash[:16]}..."
+                ), checked)
 
-                # Verify signature
-                canonical = receipt.canonical_bytes()
-                if not verify(self._public_key, canonical, receipt.signature):
-                    return False, last_valid, f"Seq {receipt.seq}: invalid signature"
+            # Verify signature
+            canonical = receipt.canonical_bytes()
+            if not verify(self._public_key, canonical, receipt.signature):
+                return ChainCheck(False, last_valid, f"Seq {receipt.seq}: invalid signature", checked)
 
-                expected_prev = sha256_hex(canonical)
-                last_valid = receipt.seq
+            expected_prev = sha256_hex(canonical)
+            last_valid = receipt.seq
+            checked += 1
 
-        return True, last_valid, "Chain valid"
+        return ChainCheck(True, last_valid, "Chain valid", checked)
 
     def get_receipts(
         self,
@@ -197,19 +293,20 @@ class ReceiptChain:
             return []
 
         all_receipts: list[Receipt] = []
-        with open(self._chain_path, "r") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                r = Receipt.from_dict(json.loads(line))
-                if tool_name and r.tool_name != tool_name:
-                    continue
-                if state and r.state != state:
-                    continue
-                if event and r.event != event:
-                    continue
-                all_receipts.append(r)
+        for raw in _lines(self._chain_path):
+            # A line that is not a receipt (cut off by a crash, damaged, not
+            # UTF-8) is skipped; the others are still listed.
+            try:
+                r = parse_receipt(raw.decode("utf-8"))
+            except ValueError:
+                continue
+            if tool_name and r.tool_name != tool_name:
+                continue
+            if state and r.state != state:
+                continue
+            if event and r.event != event:
+                continue
+            all_receipts.append(r)
 
         all_receipts.reverse()
         if limit:

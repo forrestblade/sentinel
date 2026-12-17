@@ -42,12 +42,21 @@ pub fn generate_keypair(key_dir: &Path) -> Result<(PrivateKey, PublicKey), Crypt
         .to_public_key_pem(LineEnding::LF)
         .map_err(|error| CryptoError::new(format!("Failed to encode public key: {error}")))?;
 
-    fs::write(key_dir.join("sentinel.key"), private_pem.as_bytes())
+    write_private(&key_dir.join("sentinel.key"), private_pem.as_bytes())
         .map_err(|error| CryptoError::new(format!("Failed to write private key: {error}")))?;
     fs::write(key_dir.join("sentinel.pub"), public_pem.as_bytes())
         .map_err(|error| CryptoError::new(format!("Failed to write public key: {error}")))?;
 
     Ok((private_key, public_key))
+}
+
+/// Writes the private key readable by the owner only (0600 on Unix), like the Python CLI.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    std::io::Write::write_all(&mut options.open(path)?, bytes)
 }
 
 pub fn load_private_key(path: &Path) -> Result<PrivateKey, CryptoError> {

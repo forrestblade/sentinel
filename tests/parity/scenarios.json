@@ -1,0 +1,235 @@
+{
+  "about": "Shared HTTP scenarios for the Python and the Rust server. Each scenario starts from a fresh data dir with tests/parity/sentinel.yaml. A step sends one request; expect.status must match, expect.json must be a subset of the response body, expect.prefix maps a top-level key to a required string prefix. After the steps, chain lists every receipt in data_dir/receipts.jsonl in order and sessions lists the receipts of each per-session log by session key. In a receipt, tool_output_hash null means no output hash, \"*\" means any sha256 hex, anything else must match exactly.",
+  "scenarios": [
+    {
+      "name": "gate_allows_in_idle",
+      "steps": [
+        {
+          "method": "POST", "path": "/gate",
+          "body": { "tool_name": "read", "tool_input": { "file_path": "/src/app.py" } },
+          "expect": { "status": 200, "json": { "decision": "allow", "state": "idle", "reason": "Tool 'read' allowed in state 'idle'" }, "prefix": { "context": "[Sentinel] state=idle | receipt=" } }
+        },
+        {
+          "method": "GET", "path": "/health",
+          "expect": { "status": 200, "json": { "status": "ok", "chain_length": 1, "session": null } }
+        }
+      ],
+      "chain": [
+        { "seq": 0, "tool_name": "read", "event": "gate_allow", "state": "idle", "tool_input_hash": "f2dbe1e618e68e3ffec6c4c0164076cb7328e5f2d0a8cf5b2882d5b06ee9a689", "tool_output_hash": null }
+      ]
+    },
+    {
+      "name": "planning_denies_writes",
+      "steps": [
+        {
+          "method": "POST", "path": "/transition", "body": { "to_state": "planning", "reason": "parity" },
+          "expect": { "status": 200, "json": { "previous": "idle", "current": "planning", "transition_count": 1 } }
+        },
+        {
+          "method": "POST", "path": "/gate", "body": { "tool_name": "edit", "tool_input": {} },
+          "expect": { "status": 200, "json": { "decision": "deny", "state": "planning" }, "prefix": { "reason": "Tool 'edit' not allowed in state 'planning'. Allowed: " } }
+        },
+        {
+          "method": "POST", "path": "/gate", "body": { "tool_name": "multi_tool_use.parallel", "tool_input": {} },
+          "expect": { "status": 200, "json": { "decision": "allow", "state": "planning" } }
+        },
+        {
+          "method": "POST", "path": "/gate", "body": { "tool_name": "multi_tool_useXparallel", "tool_input": {} },
+          "expect": { "status": 200, "json": { "decision": "deny" } }
+        },
+        {
+          "method": "POST", "path": "/gate", "body": { "tool_name": "read_file", "tool_input": {} },
+          "expect": { "status": 200, "json": { "decision": "deny" } }
+        }
+      ],
+      "chain": [
+        { "seq": 0, "tool_name": "manual_transition", "event": "transition", "state": "planning", "tool_input_hash": "3cd0a6227b8a53c96f793ccf9acb7610903a387ceb9cb458f8a4e5e6eac0d69c", "tool_output_hash": null },
+        { "seq": 1, "tool_name": "edit", "event": "gate_deny", "state": "planning", "tool_input_hash": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a", "tool_output_hash": null },
+        { "seq": 2, "tool_name": "multi_tool_use.parallel", "event": "gate_allow", "state": "planning", "tool_output_hash": null },
+        { "seq": 3, "tool_name": "multi_tool_useXparallel", "event": "gate_deny", "state": "planning", "tool_output_hash": null },
+        { "seq": 4, "tool_name": "read_file", "event": "gate_deny", "state": "planning", "tool_output_hash": null }
+      ]
+    },
+    {
+      "name": "guard_triggers_auto_transition",
+      "steps": [
+        {
+          "method": "POST", "path": "/transition", "body": { "to_state": "developing" },
+          "expect": { "status": 200, "json": { "previous": "idle", "current": "developing" } }
+        },
+        {
+          "method": "POST", "path": "/gate", "body": { "tool_name": "bash", "tool_input": { "command": "yarn test" } },
+          "expect": { "status": 200, "json": { "decision": "allow", "state": "developing" } }
+        },
+        {
+          "method": "POST", "path": "/gate", "body": { "tool_name": "bash", "tool_input": { "command": "npm test" } },
+          "expect": { "status": 200, "json": { "decision": "allow", "state": "testing" }, "prefix": { "context": "[Sentinel] state=testing | " } }
+        },
+        {
+          "method": "POST", "path": "/gate", "body": { "tool_name": "write", "tool_input": { "path": "x" } },
+          "expect": { "status": 200, "json": { "decision": "deny", "state": "testing" } }
+        },
+        {
+          "method": "GET", "path": "/state",
+          "expect": { "status": 200, "json": { "current": "testing", "previous": "developing", "transition_count": 2, "allowed_tools": ["read", "bash", "multi_tool_use\\.parallel"], "available_transitions": [ { "to": "developing", "trigger": "manual", "guards": [] }, { "to": "idle", "trigger": "manual", "guards": [] } ] } }
+        }
+      ],
+      "chain": [
+        { "seq": 0, "tool_name": "manual_transition", "event": "transition", "state": "developing", "tool_output_hash": null },
+        { "seq": 1, "tool_name": "bash", "event": "gate_allow", "state": "developing", "tool_output_hash": null },
+        { "seq": 2, "tool_name": "bash", "event": "gate_allow", "state": "developing", "tool_input_hash": "9178ac939ad908d8fd89e97596cdc0e5e28dee903ccb18dc79d0fb98698cbd14", "tool_output_hash": null },
+        { "seq": 3, "tool_name": "write", "event": "gate_deny", "state": "testing", "tool_output_hash": null }
+      ]
+    },
+    {
+      "name": "allowlist_is_a_full_match",
+      "steps": [
+        {
+          "method": "POST", "path": "/transition", "body": { "to_state": "docs" },
+          "expect": { "status": 200, "json": { "current": "docs" } }
+        },
+        {
+          "method": "POST", "path": "/gate", "body": { "tool_name": "read", "tool_input": {} },
+          "expect": { "status": 200, "json": { "decision": "allow" } }
+        },
+        {
+          "method": "POST", "path": "/gate", "body": { "tool_name": "readme", "tool_input": {} },
+          "expect": { "status": 200, "json": { "decision": "allow" } }
+        },
+        {
+          "method": "POST", "path": "/gate", "body": { "tool_name": "readmes", "tool_input": {} },
+          "expect": { "status": 200, "json": { "decision": "deny" } }
+        },
+        {
+          "method": "POST", "path": "/gate", "body": { "tool_name": "xread", "tool_input": {} },
+          "expect": { "status": 200, "json": { "decision": "deny" } }
+        }
+      ],
+      "chain": [
+        { "seq": 0, "tool_name": "manual_transition", "event": "transition", "state": "docs", "tool_output_hash": null },
+        { "seq": 1, "tool_name": "read", "event": "gate_allow", "state": "docs", "tool_output_hash": null },
+        { "seq": 2, "tool_name": "readme", "event": "gate_allow", "state": "docs", "tool_output_hash": null },
+        { "seq": 3, "tool_name": "readmes", "event": "gate_deny", "state": "docs", "tool_output_hash": null },
+        { "seq": 4, "tool_name": "xread", "event": "gate_deny", "state": "docs", "tool_output_hash": null }
+      ]
+    },
+    {
+      "name": "receipt_records_output_hash",
+      "steps": [
+        {
+          "method": "POST", "path": "/receipt", "body": { "tool_name": "bash", "tool_input": { "command": "npm test" }, "tool_response": { "content": "ok", "exit_code": 0 } },
+          "expect": { "status": 200, "json": { "chain_length": 1 }, "prefix": { "context": "[Sentinel] receipt=" } }
+        },
+        {
+          "method": "POST", "path": "/receipt", "body": { "tool_name": "read", "tool_input": {}, "tool_result": { "content": "ok", "exit_code": 0 } },
+          "expect": { "status": 200, "json": { "chain_length": 2 } }
+        },
+        {
+          "method": "POST", "path": "/receipt", "body": { "tool_name": "read", "tool_input": {} },
+          "expect": { "status": 200, "json": { "chain_length": 3 } }
+        }
+      ],
+      "chain": [
+        { "seq": 0, "tool_name": "bash", "event": "post_receipt", "state": "idle", "tool_input_hash": "9178ac939ad908d8fd89e97596cdc0e5e28dee903ccb18dc79d0fb98698cbd14", "tool_output_hash": "a892903d482a6a4a64f28a7a04a1504bffc68b8a4ca0cfe8dd161dc19c4a9576" },
+        { "seq": 1, "tool_name": "read", "event": "post_receipt", "state": "idle", "tool_output_hash": "a892903d482a6a4a64f28a7a04a1504bffc68b8a4ca0cfe8dd161dc19c4a9576" },
+        { "seq": 2, "tool_name": "read", "event": "post_receipt", "state": "idle", "tool_output_hash": null }
+      ]
+    },
+    {
+      "name": "sessions_get_their_own_chain",
+      "steps": [
+        {
+          "method": "POST", "path": "/gate", "body": { "tool_name": "read", "tool_input": {} },
+          "expect": { "status": 200, "json": { "decision": "allow" } }
+        },
+        {
+          "method": "POST", "path": "/session/end", "body": {},
+          "expect": { "status": 200, "json": { "ended": false, "reason": "No active session" } }
+        },
+        {
+          "method": "POST", "path": "/session", "body": { "session_file": "/tmp/parity/one.jsonl" },
+          "expect": { "status": 200, "json": { "chain_length": 0, "session": { "key": "/tmp/parity/one.jsonl" } }, "prefix": {} }
+        },
+        {
+          "method": "POST", "path": "/gate", "body": { "tool_name": "read", "tool_input": {} },
+          "expect": { "status": 200, "json": { "decision": "allow" } }
+        },
+        {
+          "method": "POST", "path": "/receipt", "body": { "tool_name": "read", "tool_input": {}, "tool_response": "done" },
+          "expect": { "status": 200, "json": { "chain_length": 2 } }
+        },
+        {
+          "method": "POST", "path": "/session/end", "body": { "session_file": "/tmp/parity/other.jsonl" },
+          "expect": { "status": 409, "json": { "ended": false, "reason": "Session mismatch" } }
+        },
+        {
+          "method": "POST", "path": "/session", "body": { "session_id": "two" },
+          "expect": { "status": 200, "json": { "chain_length": 0, "session": { "key": "two" } } }
+        },
+        {
+          "method": "POST", "path": "/gate", "body": { "tool_name": "bash", "tool_input": {} },
+          "expect": { "status": 200, "json": { "decision": "allow" } }
+        },
+        {
+          "method": "POST", "path": "/session", "body": { "session_file": "/tmp/parity/one.jsonl" },
+          "expect": { "status": 200, "json": { "chain_length": 2 } }
+        },
+        {
+          "method": "POST", "path": "/gate", "body": { "tool_name": "edit", "tool_input": {} },
+          "expect": { "status": 200, "json": { "decision": "allow" } }
+        },
+        {
+          "method": "POST", "path": "/session/end", "body": { "session_file": "/tmp/parity/one.jsonl" },
+          "expect": { "status": 200, "json": { "ended": true, "session": { "key": "/tmp/parity/one.jsonl" } } }
+        },
+        {
+          "method": "GET", "path": "/health",
+          "expect": { "status": 200, "json": { "chain_length": 1, "session": null } }
+        }
+      ],
+      "chain": [
+        { "seq": 0, "tool_name": "read", "event": "gate_allow", "state": "idle", "tool_output_hash": null }
+      ],
+      "sessions": {
+        "/tmp/parity/one.jsonl": [
+          { "seq": 0, "tool_name": "read", "event": "gate_allow", "state": "idle", "tool_output_hash": null },
+          { "seq": 1, "tool_name": "read", "event": "post_receipt", "state": "idle", "tool_output_hash": "*" },
+          { "seq": 2, "tool_name": "edit", "event": "gate_allow", "state": "idle", "tool_output_hash": null }
+        ],
+        "two": [
+          { "seq": 0, "tool_name": "bash", "event": "gate_allow", "state": "idle", "tool_output_hash": null }
+        ]
+      }
+    },
+    {
+      "name": "bad_requests",
+      "steps": [
+        {
+          "method": "POST", "path": "/transition", "body": { "to_state": "nowhere" },
+          "expect": { "status": 400, "json": { "error": "Unknown state: 'nowhere'" } }
+        },
+        {
+          "method": "POST", "path": "/transition", "body": { "reason": "no target" },
+          "expect": { "status": 400, "json": { "error": "Missing 'to_state'" } }
+        },
+        {
+          "method": "POST", "path": "/session", "body": { "metadata": 1 },
+          "expect": { "status": 400, "json": { "error": "Missing 'session_id' or 'session_file'" } }
+        },
+        {
+          "method": "POST", "path": "/gate", "raw_body": "{not json",
+          "expect": { "status": 400, "json": { "error": "Invalid JSON" } }
+        },
+        {
+          "method": "POST", "path": "/receipt", "raw_body": "{not json",
+          "expect": { "status": 400, "json": { "error": "Invalid JSON" } }
+        },
+        {
+          "method": "GET", "path": "/state",
+          "expect": { "status": 200, "json": { "current": "idle", "transition_count": 0 } }
+        }
+      ],
+      "chain": []
+    }
+  ]
+}

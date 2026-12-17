@@ -12,13 +12,22 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+    "hypothesis>=6.100",
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
     "pytest-aiohttp>=1.0",
 ]
 
+# The Rust port lives in src/, which setuptools would otherwise take for a
+# src-layout package directory and install no Python package at all.
+[tool.setuptools]
+packages = ["sentinel"]
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+# Any warning fails the run, so deprecations surface before they break.
+filterwarnings = ["error"]
 
 [project.scripts]
 sentinel = "sentinel.cli:cli"

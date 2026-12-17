@@ -102,3 +102,42 @@ fn sha256_deterministic() {
 fn sha256_different_inputs() {
     assert_ne!(sha256_hex(b"a"), sha256_hex(b"b"));
 }
+
+#[cfg(unix)]
+#[test]
+fn private_key_is_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    generate_keypair(dir.path()).unwrap();
+    let mode = std::fs::metadata(dir.path().join("sentinel.key"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+/// Pins that only the canonical base64 text of a signature verifies, as the
+/// Python side now also requires.
+#[test]
+fn verify_rejects_signature_text_that_only_decodes_alike() {
+    let private_key = ed25519_dalek::SigningKey::from_bytes(&[0; 32]);
+    let public_key = private_key.verifying_key();
+    let data = b"receipt";
+    let signature = sign(&private_key, data);
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let last = signature.as_bytes()[85] as char;
+    let same_top_bits = alphabet.as_bytes()[alphabet.find(last).unwrap() | 0b1111] as char;
+    let mut padding_bits = signature.clone();
+    padding_bits.replace_range(85..86, &same_top_bits.to_string());
+    let outside_alphabet = format!("{}!{}", &signature[..10], &signature[10..]);
+
+    for changed in [
+        padding_bits,
+        outside_alphabet,
+        format!("{signature}\n"),
+        signature.trim_end_matches('=').to_string(),
+    ] {
+        assert!(!verify(&public_key, data, &changed), "{changed}");
+    }
+    assert!(verify(&public_key, data, &signature));
+}

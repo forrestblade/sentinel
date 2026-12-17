@@ -126,6 +126,30 @@ fn parallel_tool_pattern_matching() {
 }
 
 #[test]
+fn allowlist_alternation_matches_the_whole_name() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("sentinel.yaml");
+    fs::write(
+        &path,
+        r#"
+fsm:
+  initial_state: "docs"
+  states:
+    docs:
+      allowed_tools: ["read|readme"]
+"#,
+    )
+    .unwrap();
+    let config = load_config(&path).unwrap();
+    let fsm = SentinelFsm::new(config.fsm, state_path(&dir)).unwrap();
+
+    assert!(fsm.is_tool_allowed("read").0);
+    assert!(fsm.is_tool_allowed("readme").0);
+    assert!(!fsm.is_tool_allowed("readmes").0);
+    assert!(!fsm.is_tool_allowed("xread").0);
+}
+
+#[test]
 fn transition_to_valid_state() {
     let (dir, config) = sample_fsm_config();
     let mut fsm = SentinelFsm::new(config, state_path(&dir)).unwrap();

@@ -1,12 +1,24 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { closeSync, openSync, readFileSync, unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const SENTINEL_URL = process.env.SENTINEL_URL ?? "http://127.0.0.1:9800";
 const SENTINEL_COMMAND = process.env.SENTINEL_COMMAND ?? "sentinel";
 const SENTINEL_CONFIG = process.env.SENTINEL_CONFIG;
+// Every request to the server gives up after this long, so a server that accepts
+// connections but never answers cannot hold up pi (fail-open).
+const SENTINEL_TIMEOUT_MS = Number(process.env.SENTINEL_TIMEOUT_MS) || 3000;
+
+function deadline(signal?: AbortSignal) {
+  const timeout = AbortSignal.timeout(SENTINEL_TIMEOUT_MS);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
 
 type Transition = { to: string; trigger: string; guards?: Array<{ field: string; pattern: string }> };
-type SentinelState =
+export type SentinelState =
   | "idle"
   | "thinking"
   | "planning"
@@ -18,21 +30,21 @@ type SentinelState =
   | "developing"
   | "reviewing";
 
-type InferredState = { state: SentinelState; reason: string };
+export type InferredState = { state: SentinelState; reason: string };
 
 async function post(path: string, body: unknown, signal?: AbortSignal) {
   const response = await fetch(`${SENTINEL_URL}${path}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
-    signal,
+    signal: deadline(signal),
   });
   if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
   return response.json() as Promise<any>;
 }
 
 async function get(path: string, signal?: AbortSignal) {
-  const response = await fetch(`${SENTINEL_URL}${path}`, { signal });
+  const response = await fetch(`${SENTINEL_URL}${path}`, { signal: deadline(signal) });
   if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
   return response.json() as Promise<any>;
 }
@@ -46,16 +58,99 @@ async function healthy(signal?: AbortSignal) {
   }
 }
 
-function startSentinel() {
-  const args = SENTINEL_CONFIG ? ["--config", SENTINEL_CONFIG, "start"] : ["start"];
-  const child = spawn(SENTINEL_COMMAND, args, {
-    detached: true,
-    stdio: "ignore",
-    windowsHide: true,
-    shell: process.platform === "win32",
-  });
-  child.unref();
-  return true;
+// The Rust server answers within ~0.1 s; the Python one needs ~1.3 s on an M3 Pro.
+async function waitHealthy(timeoutMs = 5000, stepMs = 100, gaveUp: () => boolean = () => false) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline && !gaveUp()) {
+    if (await healthy()) return true;
+    await new Promise((resolve) => setTimeout(resolve, stepMs));
+  }
+  return healthy();
+}
+
+type StartAttempt = { error?: Error; done(): void };
+
+// The most of start's error output shown in pi's warning.
+const START_ERROR_MAX = 400;
+
+function startSentinel(): StartAttempt {
+  // start's stderr goes to a file, not a pipe: a pipe closes with pi, and the
+  // server must not die writing to it later. Read if start exits, removed when
+  // the attempt is done; a running server keeps its handle to the unlinked file.
+  // A name no one can guess, opened only if it does not exist yet, so a link
+  // another user planted there is never followed.
+  const logPath = join(tmpdir(), `pi-sentinel-start-${process.pid}-${randomUUID()}.log`);
+  let log: number | "ignore" = "ignore";
+  try {
+    log = openSync(logPath, "wx", 0o600);
+  } catch {
+    // No log: start's error is then reported by its exit code alone.
+  }
+  // Whatever is at the name if the open failed is not ours: never read or remove it.
+  const opened = typeof log === "number";
+  const attempt: StartAttempt = {
+    done() {
+      if (!opened) return;
+      try {
+        unlinkSync(logPath);
+      } catch {
+        // Gone already, or Windows will not remove a file the server holds open.
+      }
+    },
+  };
+  const { file, args, shell } = startCommand(process.platform, SENTINEL_COMMAND, SENTINEL_CONFIG);
+  try {
+    const child = spawn(file, args, {
+      detached: true,
+      stdio: ["ignore", "ignore", log],
+      windowsHide: true,
+      shell,
+    });
+    // Without a listener a missing command (ENOENT) is an uncaught exception in pi.
+    child.on("error", (error) => {
+      attempt.error = error;
+    });
+    // A start that exits before the server answers has given up (the PID file
+    // names another program, the port is taken, no keys): say why.
+    child.on("exit", (code, signal) => {
+      attempt.error ??= new Error(startFailure(opened ? logPath : undefined, code, signal));
+    });
+    child.unref();
+  } finally {
+    if (typeof log === "number") closeSync(log);
+  }
+  return attempt;
+}
+
+/** How `start` is run: the program and its arguments, or on Windows one
+ * line for cmd.exe, each part quoted when cmd.exe would split it or act on
+ * it. Arguments beside shell: true print DEP0190 on Node 24 and later. */
+export function startCommand(platform: NodeJS.Platform, command: string, config: string | undefined) {
+  const args = config ? ["--config", config, "start"] : ["start"];
+  if (platform === "win32") {
+    return { file: [command, ...args].map(cmdQuote).join(" "), args: [] as string[], shell: true };
+  }
+  return { file: command, args, shell: false };
+}
+
+/** One part of a cmd.exe line. Quoted, a space does not split it and
+ * & | < > ^ ( ) , ; = are text; %NAME% still expands. The C runtime reads
+ * backslashes before the closing quote as escaping it, so trailing ones
+ * are doubled. A path holds no " on Windows. */
+function cmdQuote(part: string) {
+  if (!/[\s&|<>^(),;=]/.test(part)) return part;
+  return `"${part.replace(/(\\+)$/, "$1$1")}"`;
+}
+
+function startFailure(logPath: string | undefined, code: number | null, signal: string | null) {
+  let text = "";
+  try {
+    if (logPath) text = readFileSync(logPath, "utf8").split(/\s*\n\s*/).filter(Boolean).join(" ");
+  } catch {
+    // Fall back to the exit code.
+  }
+  if (text.length > START_ERROR_MAX) text = `${text.slice(0, START_ERROR_MAX)}…`;
+  return text || (signal ? `killed by ${signal}` : `exited with code ${code}`);
 }
 
 function formatTransitions(transitions: Transition[] = []) {
@@ -75,7 +170,7 @@ function formatToolList(tools: string[] = [], max = 6) {
   return `${tools.slice(0, max).join(", ")} +${tools.length - max} more`;
 }
 
-function inferStateFromText(text: string): InferredState {
+export function inferStateFromText(text: string): InferredState {
   const normalized = text.toLowerCase();
   if (/\b(push|publish|upload)\b.*\b(commit|branch|remote|origin)\b|\bgit\s+push\b/.test(normalized)) {
     return { state: "pushing", reason: "user context mentions pushing" };
@@ -120,7 +215,7 @@ function isReadOnlyBash(command: string) {
   return /^\s*(ls|dir|pwd|echo|cat|type|find|rg|grep|git\s+(status|diff|log|show|branch)|npm\s+ls|pnpm\s+ls)\b/.test(command);
 }
 
-function inferStateFromToolCall(toolName: string, input: any): InferredState | undefined {
+export function inferStateFromToolCall(toolName: string, input: any): InferredState | undefined {
   if (toolName === "bash" && typeof input?.command === "string") {
     const command = input.command;
     if (isTestCommand(command)) return { state: "testing", reason: "bash command runs tests" };
@@ -138,7 +233,6 @@ function inferStateFromToolCall(toolName: string, input: any): InferredState | u
 
 export default function (pi: ExtensionAPI) {
   let warnedDown = false;
-  let started = false;
   // Keep the status-line indicator on by default. The larger widget is opt-in
   // so the same Sentinel state is not rendered twice in the normal TUI.
   let widgetVisible = false;
@@ -209,12 +303,12 @@ export default function (pi: ExtensionAPI) {
   }
 
   pi.on("session_start", async (event, ctx) => {
-    if (!(await healthy())) {
-      started = startSentinel();
-      if (started) await new Promise((resolve) => setTimeout(resolve, 800));
-    }
+    let attempt: StartAttempt | undefined;
+    if (!(await healthy())) attempt = startSentinel();
 
-    if (await healthy()) {
+    const up = await waitHealthy(attempt ? 5000 : 0, 100, () => attempt?.error !== undefined);
+    attempt?.done();
+    if (up) {
       warnedDown = false;
       try {
         await registerSession(ctx, event.reason);
@@ -222,7 +316,8 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.notify(`Sentinel session log failed: ${String(error)}`, "warning");
       }
     } else {
-      ctx.ui.notify("Sentinel off; fail-open.", "warning");
+      const why = attempt?.error ? ` (could not start ${SENTINEL_COMMAND}: ${attempt.error.message})` : "";
+      ctx.ui.notify(`Sentinel off; fail-open.${why}`, "warning");
       warnedDown = true;
     }
 
@@ -253,7 +348,8 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("before_agent_start", async (event) => {
     // Re-check after input transforms/templates/skills so expanded context drives the state.
-    nextAgentState = inferStateFromText(event.prompt);
+    // Runs started by a custom message carry no prompt; keep the state from the last input.
+    if (event.messageType === "user") nextAgentState = inferStateFromText(event.prompt);
   });
 
   pi.on("agent_start", async (_event, ctx) => {
