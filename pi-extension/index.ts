@@ -122,12 +122,23 @@ function startSentinel(): StartAttempt {
 }
 
 /** How `start` is run: the program and its arguments, or on Windows one
- * line for cmd.exe, joined with spaces and unquoted, as Node joined them
- * before. Arguments beside shell: true print DEP0190 on Node 24 and later. */
+ * line for cmd.exe, each part quoted when cmd.exe would split it or act on
+ * it. Arguments beside shell: true print DEP0190 on Node 24 and later. */
 export function startCommand(platform: NodeJS.Platform, command: string, config: string | undefined) {
   const args = config ? ["--config", config, "start"] : ["start"];
-  if (platform === "win32") return { file: [command, ...args].join(" "), args: [] as string[], shell: true };
+  if (platform === "win32") {
+    return { file: [command, ...args].map(cmdQuote).join(" "), args: [] as string[], shell: true };
+  }
   return { file: command, args, shell: false };
+}
+
+/** One part of a cmd.exe line. Quoted, a space does not split it and
+ * & | < > ^ ( ) , ; = are text; %NAME% still expands. The C runtime reads
+ * backslashes before the closing quote as escaping it, so trailing ones
+ * are doubled. A path holds no " on Windows. */
+function cmdQuote(part: string) {
+  if (!/[\s&|<>^(),;=]/.test(part)) return part;
+  return `"${part.replace(/(\\+)$/, "$1$1")}"`;
 }
 
 function startFailure(logPath: string | undefined, code: number | null, signal: string | null) {
