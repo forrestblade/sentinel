@@ -86,13 +86,20 @@ jobs:
           SENTINEL_RUST_BIN: target/debug/sentinel${{ runner.os == 'Windows' && '.exe' || '' }}
 
   pi-extension:
-    name: pi extension (Node ${{ matrix.node-version }})
-    runs-on: ubuntu-latest
+    name: pi extension (Node ${{ matrix.node-version }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         # 22 is the oldest Node pi supports (engines: >=22.19).
         node-version: [22, 24]
+        # Windows runs auto-start through cmd.exe; the planted-link test
+        # skips there (symbolic links need administrator rights).
+        include:
+          - os: windows-latest
+            node-version: 24
     defaults:
       run:
         working-directory: pi-extension

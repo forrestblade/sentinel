@@ -27,6 +27,12 @@ describe("auto-start", () => {
     }
     assert.deepEqual(crashes, []);
     const warning = pi.notes.find((n) => n.level === "warning");
-    assert.match(warning?.message ?? "", /fail-open.*could not start \/nonexistent\/sentinel-for-tests.*ENOENT/);
+    // On Windows cmd.exe runs the command and exits 1 with its own message;
+    // elsewhere the spawn itself fails with ENOENT.
+    const why = process.platform === "win32" ? "" : ".*ENOENT";
+    assert.match(
+      warning?.message ?? "",
+      new RegExp(`fail-open.*could not start /nonexistent/sentinel-for-tests${why}`),
+    );
   });
 });

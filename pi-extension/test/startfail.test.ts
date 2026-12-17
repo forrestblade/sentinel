@@ -16,13 +16,18 @@ import { join } from "node:path";
 import { fakePi, fakeSentinel } from "./harness.ts";
 
 // A sentinel command that refuses to start, as `sentinel start` does when the
-// PID file names a live process it cannot tell about.
+// PID file names a live process it cannot tell about. On Windows the
+// extension runs it through cmd.exe, so there it is a batch file.
+const windows = process.platform === "win32";
 const dir = mkdtempSync(join(tmpdir(), "sentinel-startfail-"));
-const command = join(dir, "sentinel");
+const command = join(dir, windows ? "sentinel.cmd" : "sentinel");
 writeFileSync(
   command,
-  "#!/bin/sh\necho 'Sentinel may already be running: PID 4242 is \"sleep\".' >&2\n" +
-    "echo 'Delete the PID file if no Sentinel server is running.' >&2\nexit 1\n",
+  windows
+    ? "@echo off\r\n>&2 echo Sentinel may already be running: PID 4242 is \"sleep\".\r\n" +
+        ">&2 echo Delete the PID file if no Sentinel server is running.\r\nexit /b 1\r\n"
+    : "#!/bin/sh\necho 'Sentinel may already be running: PID 4242 is \"sleep\".' >&2\n" +
+        "echo 'Delete the PID file if no Sentinel server is running.' >&2\nexit 1\n",
 );
 chmodSync(command, 0o755);
 process.env.SENTINEL_URL = "http://127.0.0.1:9";
@@ -35,7 +40,7 @@ after(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-describe("auto-start that fails", { skip: process.platform === "win32" }, () => {
+describe("auto-start that fails", () => {
   it("shows start's own error at once and leaves no log file", async () => {
     // Other test files run at the same time in their own processes.
     const ours = (name: string) => name.startsWith(`pi-sentinel-start-${process.pid}-`);
@@ -57,7 +62,8 @@ describe("auto-start that fails", { skip: process.platform === "win32" }, () => 
     assert.deepEqual(readdirSync(tmpdir()).filter(ours), []);
   });
 
-  it("does not write through a link planted at the log's name", async () => {
+  // Windows lets only administrators (or developer mode) make symbolic links.
+  it("does not write through a link planted at the log's name", { skip: windows }, async () => {
     // Another local user who can guess the name could plant a link to one of
     // our files there; the log must not open it (and empty it).
     const victim = join(dir, "victim");
