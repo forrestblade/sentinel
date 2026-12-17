@@ -1491,6 +1491,63 @@ fn server_removes_its_pid_file_on_sigterm_and_sigint() {
     }
 }
 
+/// Every other signal that ends a process by default ends the server on
+/// the spot: SIGHUP when its terminal closes, SIGKILL, and on macOS SIGEMT,
+/// a signal Node cannot handle at all (target-profile-scripts documents it).
+/// The PID file stays behind; status calls it stale and the next start
+/// replaces it.
+#[cfg(unix)]
+#[test]
+fn a_server_ended_by_a_signal_it_does_not_handle_leaves_a_stale_pid_file() {
+    use std::os::unix::process::ExitStatusExt;
+    let mut signals = vec![(1, "SIGHUP"), (9, "SIGKILL")];
+    // 7 is SIGEMT on macOS and SIGBUS on Linux.
+    if cfg!(target_os = "macos") {
+        signals.push((7, "SIGEMT"));
+    }
+    for (signal, name) in signals {
+        let dir = TempDir::new().unwrap();
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = std_listener.local_addr().unwrap().port();
+        drop(std_listener);
+        let config_path = write_config_with_port(&dir, port);
+        let config = load_config(&config_path).unwrap();
+        let data_dir = std::path::PathBuf::from(&config.server.data_dir);
+        fs::create_dir_all(&data_dir).unwrap();
+        generate_keypair(&data_dir.join("keys")).unwrap();
+        let pid_path = data_dir.join("sentinel.pid");
+        let config = config_path.to_str().unwrap();
+
+        let mut server = Server::start(&config_path);
+        let pid = server.0.id();
+        assert!(wait_until(|| {
+            pid_path.exists() && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+        }));
+        send_signal(pid, signal);
+        let status = server.0.wait().unwrap();
+        assert_eq!(status.signal(), Some(signal), "{name}: {status:?}");
+        assert_eq!(
+            fs::read_to_string(&pid_path).unwrap().trim(),
+            pid.to_string(),
+            "{name}: the server removed its PID file; if it handles {name} now, \
+             test it with SIGTERM and SIGINT above"
+        );
+
+        bin()
+            .args(["--config", config, "status"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Server: not running (stale PID)"));
+        let _next = Server::start(&config_path);
+        assert!(
+            wait_until(|| fs::read_to_string(&pid_path)
+                .is_ok_and(|text| text.trim() != pid.to_string())
+                && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()),
+            "{name}: the next start did not replace the PID file and serve"
+        );
+    }
+}
+
 #[test]
 fn transition_posts_to_running_server() {
     let dir = TempDir::new().unwrap();
