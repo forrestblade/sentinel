@@ -7,9 +7,10 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
-  unlinkSync,
   writeFileSync,
 } from "node:fs";
+import crypto from "node:crypto";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -65,31 +66,31 @@ describe("auto-start that fails", () => {
   // Windows lets only administrators (or developer mode) make symbolic links.
   it("does not write through a link planted at the log's name", { skip: windows }, async () => {
     // Another local user who can guess the name could plant a link to one of
-    // our files there; the log must not open it (and empty it).
+    // our files there; the log must not open it (and empty it). The name ends
+    // in a random UUID, so to plant at the very name this attempt uses, the
+    // test fixes the UUID for the attempt.
     const victim = join(dir, "victim");
     writeFileSync(victim, "keep\n");
-    const planted: string[] = [];
-    const from = Date.now();
-    for (let ms = from; ms < from + 3000; ms++) {
-      const link = join(tmpdir(), `pi-sentinel-start-${process.pid}-${ms}.log`);
-      symlinkSync(victim, link);
-      planted.push(link);
-    }
+    const uuid = "00000000-0000-4000-8000-000000000000";
+    const link = join(tmpdir(), `pi-sentinel-start-${process.pid}-${uuid}.log`);
+    symlinkSync(victim, link);
+    const randomUUID = crypto.randomUUID;
+    crypto.randomUUID = () => uuid;
+    syncBuiltinESMExports();
     try {
       const pi = fakePi();
       extension(pi.pi);
       await pi.emit("session_start", { reason: "startup" });
       await pi.emit("session_shutdown", { reason: "quit" });
-      assert.ok(Date.now() < from + 3000, "the start came after the planted names");
       assert.equal(readFileSync(victim, "utf8"), "keep\n");
+      // The attempt used the planted name: start's error never reached a log.
+      const warning = pi.notes.find((n) => n.level === "warning");
+      assert.ok(warning, "no warning");
+      assert.doesNotMatch(warning.message, /PID 4242/);
     } finally {
-      for (const link of planted) {
-        try {
-          unlinkSync(link);
-        } catch {
-          // Removed by the attempt itself.
-        }
-      }
+      crypto.randomUUID = randomUUID;
+      syncBuiltinESMExports();
+      rmSync(link, { force: true });
     }
   });
 });
