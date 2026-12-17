@@ -293,7 +293,7 @@ def remove_pid(data_dir: Path) -> None:
     start may have written its own since."""
     pid_path = data_dir / "sentinel.pid"
     try:
-        if pid_path.read_text().strip() == str(os.getpid()):
+        if pid_path.read_bytes().strip() == str(os.getpid()).encode():
             pid_path.unlink()
     except FileNotFoundError:
         pass

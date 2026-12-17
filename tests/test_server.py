@@ -1,6 +1,7 @@
 """Tests for the sentinel HTTP server."""
 
 import json
+import os
 
 import pytest
 import yaml
@@ -9,7 +10,7 @@ from aiohttp.test_utils import AioHTTPTestCase, unittest_run_loop
 
 from sentinel.config import load_config
 from sentinel.crypto import generate_keypair
-from sentinel.server import create_app
+from sentinel.server import create_app, remove_pid
 from tests.conftest import SAMPLE_CONFIG
 
 
@@ -247,3 +248,16 @@ async def test_full_flow(aiohttp_client, sentinel_app):
     # Verify chain grew
     health = await (await client.get("/health")).json()
     assert health["chain_length"] == 2  # gate + receipt
+
+
+def test_remove_pid_leaves_a_pid_file_that_is_not_text(tmp_path):
+    """Shutdown must not crash on a PID file that is not UTF-8 (the Rust
+    server leaves it too); a file holding our own PID is removed."""
+    pid_file = tmp_path / "sentinel.pid"
+    pid_file.write_bytes(b"\xff\xfe")
+    remove_pid(tmp_path)
+    assert pid_file.read_bytes() == b"\xff\xfe"
+
+    pid_file.write_text(str(os.getpid()))
+    remove_pid(tmp_path)
+    assert not pid_file.exists()
