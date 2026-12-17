@@ -1429,18 +1429,36 @@ mod tests {
     /// A live PID whose command line cannot be read (here a zombie: it
     /// answers `kill -0`, but its arguments are gone) may be a server, so
     /// it is not taken for a stale PID.
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn unreadable_command_line_is_not_gone() {
+        use std::ffi::{c_int, c_uint, c_void};
+        unsafe extern "C" {
+            fn waitid(idtype: c_int, id: c_uint, infop: *mut c_void, options: c_int) -> c_int;
+        }
+        const P_PID: c_int = 1;
+        const WEXITED: c_int = 4;
+        #[cfg(target_os = "linux")]
+        const WNOWAIT: c_int = 0x0100_0000;
+        #[cfg(target_os = "macos")]
+        const WNOWAIT: c_int = 0x20;
+
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let pid = i32::try_from(child.id()).unwrap();
-        // Not waited for, so it stays a zombie once it has exited.
-        for _ in 0..100 {
-            if process_args(pid).is_none() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
+        // Waits until it has exited but leaves it a zombie (WNOWAIT). Polling
+        // for an unreadable command line instead could stop too early: right
+        // after exec Linux's /proc cmdline reads empty for a moment.
+        let mut info = [0u64; 32]; // larger than siginfo_t on both systems
+        // SAFETY: info is a writable buffer larger than a siginfo_t.
+        let waited = unsafe {
+            waitid(
+                P_PID,
+                child.id(),
+                info.as_mut_ptr().cast(),
+                WEXITED | WNOWAIT,
+            )
+        };
+        assert_eq!(waited, 0, "{}", std::io::Error::last_os_error());
         let check = server_check(pid, std::path::Path::new("/nonexistent/sentinel.pid"));
         let _ = child.wait();
         assert!(matches!(check, ServerCheck::Other(None)));
