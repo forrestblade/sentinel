@@ -812,6 +812,81 @@ def test_stop_does_not_fail_when_the_server_removes_its_pid_file_first(tmp_path,
     assert result.output == "Sentinel stopped (PID 4242).\n"
 
 
+@pytest.fixture
+def pid_file_vanishes(monkeypatch):
+    """The PID file is gone by the time the CLI reads it, though an exists()
+    just before still saw it: the server removes its own file as it exits,
+    and that can fall between the two."""
+    def make(pid_path):
+        real_exists = type(pid_path).exists
+        monkeypatch.setattr(type(pid_path), "exists",
+                            lambda path: path == pid_path or real_exists(path))
+    return make
+
+
+def test_stop_takes_a_pid_file_gone_before_its_read_for_no_server(tmp_path, pid_file_vanishes):
+    config, data = _initialised(tmp_path)
+    pid_file_vanishes(data / "sentinel.pid")
+    result = _run("--config", str(config), "stop")
+    assert result.exit_code == 0, result.output
+    assert result.output == "Sentinel is not running (no PID file).\n"
+
+
+def test_status_takes_a_pid_file_gone_before_its_read_for_no_server(tmp_path, pid_file_vanishes):
+    config, data = _initialised(tmp_path)
+    pid_file_vanishes(data / "sentinel.pid")
+    result = _run("--config", str(config), "status")
+    assert result.exit_code == 0, result.output
+    assert "Server: not running\n" in result.output
+
+
+def test_start_takes_a_pid_file_gone_before_its_read_for_none(tmp_path, pid_file_vanishes,
+                                                              monkeypatch):
+    config, data = _initialised(tmp_path)
+    pid_file_vanishes(data / "sentinel.pid")
+    started = []
+    monkeypatch.setattr("sentinel.server.run_server", lambda *args: started.append(args))
+    result = _run("--config", str(config), "start")
+    assert result.exit_code == 0, result.output
+    assert len(started) == 1
+
+
+def test_start_does_not_fail_when_a_stale_pid_file_goes_before_its_removal(tmp_path, monkeypatch):
+    """A stale PID file can also go between start's read and its removal."""
+    from sentinel import cli as cli_module
+
+    config, data = _initialised(tmp_path)
+    pid_path = data / "sentinel.pid"
+    pid_path.write_text("4242\n")
+
+    def gone(pid, path):
+        pid_path.unlink()
+        return cli_module.GONE
+
+    monkeypatch.setattr(cli_module, "_check_pid_file", gone)
+    started = []
+    monkeypatch.setattr("sentinel.server.run_server", lambda *args: started.append(args))
+    result = _run("--config", str(config), "start")
+    assert result.exit_code == 0, result.output
+    assert len(started) == 1
+
+
+def test_stop_does_not_fail_when_an_invalid_pid_file_goes_before_its_removal(tmp_path,
+                                                                             monkeypatch):
+    config, data = _initialised(tmp_path)
+    pid_path = data / "sentinel.pid"
+    pid_path.write_text("abc\n")
+    real_unlink = type(pid_path).unlink
+
+    def unlink(path, missing_ok=False):
+        if path == pid_path:
+            real_unlink(path)  # someone else got there first
+        return real_unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(type(pid_path), "unlink", unlink)
+    _assert_message(_run("--config", str(config), "stop"), 'Invalid PID in PID file: "abc"')
+
+
 def test_daemon_start_reports_a_server_that_does_not_answer(tmp_path, monkeypatch):
     """A background server still running but silent after the wait is
     reported as such (exit 0), not as one that exited. It runs in its own

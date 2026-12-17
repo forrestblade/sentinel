@@ -295,15 +295,30 @@ class _UserError(Exception):
 PID_MAX = 2**31 - 1  # the largest pid_t
 
 
-def _read_pid(pid_path: Path) -> int | None:
-    """The PID in the PID file, or None unless it is a positive pid_t.
+def _pid_file_text(pid_path: Path) -> str | None:
+    """The PID file's text, stripped, or None when there is no PID file. A
+    file that goes between an exists() check and this read counts as none:
+    the server removes its own file as it exits, at any moment."""
+    try:
+        return pid_path.read_text(errors="replace").strip()
+    except FileNotFoundError:
+        return None
+
+
+def _parse_pid(text: str) -> int | None:
+    """The PID in the PID file's text, or None unless it is a positive pid_t.
 
     PID 0 or a negative PID would signal a whole process group; os.kill
     raises OverflowError above PID_MAX."""
-    text = pid_path.read_text(errors="replace").strip()
     if text.isascii() and text.isdigit() and len(text) <= 10 and 0 < int(text) <= PID_MAX:
         return int(text)
     return None
+
+
+def _read_pid(pid_path: Path) -> int | None:
+    """The PID in the PID file, or None when there is none or it is not valid."""
+    text = _pid_file_text(pid_path)
+    return None if text is None else _parse_pid(text)
 
 
 def _pid_file_holds(pid_path: Path, pid: int) -> bool:
@@ -479,8 +494,9 @@ def start(ctx: click.Context, host: str | None, port: int | None, daemon: bool) 
     config = load_config(config_path)
     pid_path = config.server.data_dir / "sentinel.pid"
 
-    if pid_path.exists():
-        pid = _read_pid(pid_path)
+    text = _pid_file_text(pid_path)
+    if text is not None:
+        pid = _parse_pid(text)
         check = _check_pid_file(pid, pid_path) if pid is not None else GONE
         if check == SENTINEL:
             click.echo(f"Sentinel already running (PID {pid})", err=True)
@@ -491,7 +507,7 @@ def start(ctx: click.Context, host: str | None, port: int | None, daemon: bool) 
                              "not look like a Sentinel server. Left it and the PID file alone; "
                              f"delete {pid_path} if no Sentinel server is running, then start "
                              "again.")
-        pid_path.unlink()
+        pid_path.unlink(missing_ok=True)
 
     if daemon:
         h = host or config.server.host
@@ -537,14 +553,14 @@ def stop(ctx: click.Context) -> None:
     config = load_config(config_path)
     pid_path = config.server.data_dir / "sentinel.pid"
 
-    if not pid_path.exists():
+    text = _pid_file_text(pid_path)
+    if text is None:
         click.echo("Sentinel is not running (no PID file).")
         return
 
-    pid = _read_pid(pid_path)
+    pid = _parse_pid(text)
     if pid is None:
-        text = pid_path.read_text(errors="replace").strip()
-        pid_path.unlink()
+        pid_path.unlink(missing_ok=True)
         raise _UserError(f'Invalid PID in PID file: "{text}" (removed the file)')
     check = _check_pid_file(pid, pid_path)
     if check not in (SENTINEL, GONE):
@@ -587,8 +603,9 @@ def status(ctx: click.Context) -> None:
 
     # Server status
     pid_path = data_dir / "sentinel.pid"
-    if pid_path.exists():
-        pid = _read_pid(pid_path)
+    text = _pid_file_text(pid_path)
+    if text is not None:
+        pid = _parse_pid(text)
         if pid is None:
             click.echo("Server: not running (invalid PID file)")
         elif (check := _check_pid_file(pid, pid_path)) == SENTINEL:
