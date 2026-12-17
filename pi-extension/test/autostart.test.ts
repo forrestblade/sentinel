@@ -27,7 +27,8 @@ describe("auto-start", () => {
     }
     assert.deepEqual(crashes, []);
     const warning = pi.notes.find((n) => n.level === "warning");
-    // On Windows cmd.exe runs the command and exits 1 with its own message;
+    // On Windows cmd.exe runs the command and exits non-zero (9009 or 3)
+    // with its own message;
     // elsewhere the spawn itself fails with ENOENT.
     const why = process.platform === "win32" ? "" : ".*ENOENT";
     assert.match(

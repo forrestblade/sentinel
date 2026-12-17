@@ -447,8 +447,9 @@ fn parse_pid(text: &str) -> Option<i32> {
 /// any program, so only a process run as `sentinel ... start` (or Python's
 /// `sentinel.cli ... start`) counts as the server.
 enum ServerCheck {
-    /// No process we may signal has the PID, or the process started after
-    /// the PID file was written, so it did not write it.
+    /// No process has the PID (one we may not signal, another user's, still
+    /// counts as there), or the process started after the PID file was
+    /// written, so it did not write it.
     Gone,
     Sentinel,
     /// A program that does not look like Sentinel, by name, or None when its
