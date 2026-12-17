@@ -19,21 +19,56 @@ DEFAULT_CONFIG_PATH = DEFAULT_CONFIG_DIR / "sentinel.yaml"
 DEFAULT_DATA_DIR = DEFAULT_CONFIG_DIR / "data"
 
 
+def _kernel32():
+    """kernel32 with the argument types of the calls made here. Without them
+    ctypes passes a handle as a C int, which masks a handle above 2**31 to
+    the wrong value."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    return kernel32
+
+
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+
+def _windows_image(pid: int) -> str | None:
+    """The path of the program a Windows process runs (its image), or None
+    when it cannot be read."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = _kernel32()
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return None
+    try:
+        size = wintypes.DWORD(32768)
+        buffer = ctypes.create_unicode_buffer(size.value)
+        if not kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
+            return None
+        return buffer.value[:size.value]
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def _is_process_running(pid: int) -> bool:
     """Return True if pid appears to be alive on POSIX or Windows."""
     if os.name == "nt":
         import ctypes
         from ctypes import wintypes
 
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        # Without argtypes ctypes passes a handle as a C int, which masks
-        # a handle above 2**31 to the wrong value.
-        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        kernel32.OpenProcess.restype = wintypes.HANDLE
-        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
-        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        kernel32 = _kernel32()
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not handle:
             return False
         # The process object outlives the process while anyone holds a handle
@@ -232,7 +267,15 @@ def _server_check(pid: int) -> str:
     if not _is_process_running(pid):
         return GONE
     if os.name == "nt":
-        return SENTINEL  # no command line to check; Windows keeps the old check
+        # No command line here, but the image: Sentinel's binary, or the
+        # Python interpreter a console script's launcher or --daemon starts.
+        image = _windows_image(pid)
+        if image is None:
+            return "a program whose command line could not be read"
+        name = _program_name(image)
+        if name.lower() in ("sentinel.exe", "sentinel") or _is_python(name):
+            return SENTINEL
+        return f'"{name}"'
     args = _process_args(pid)
     if args is None:
         return "a program whose command line could not be read"

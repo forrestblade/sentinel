@@ -245,7 +245,8 @@ def _left_alone(pid, program, pid_path):
             "server is running.\n")
 
 
-posix_only = pytest.mark.skipif(os.name == "nt", reason="Windows keeps the old check")
+posix_only = pytest.mark.skipif(os.name == "nt",
+                                reason="needs /bin/sh or sleep, or a command line Windows does not read")
 
 
 def _written_ago(path, secs):
@@ -1012,7 +1013,7 @@ class _FakeKernel32:
     a handle while the process object exists, which is also after it exited
     while someone (a Popen, its parent) still holds a handle to it."""
 
-    def __init__(self, handle, exit_code):
+    def __init__(self, handle, exit_code, image=None):
         self.closed = []
 
         # Plain functions, not methods, so the code can set restype on them.
@@ -1028,6 +1029,16 @@ class _FakeKernel32:
 
         def close_handle(handle):
             self.closed.append(handle)
+
+        # image None: the call fails.
+        def query_full_process_image_name(handle, flags, buffer, size):
+            if image is None:
+                return 0
+            buffer.value = image
+            size._obj.value = len(image)
+            return 1
+
+        self.QueryFullProcessImageNameW = query_full_process_image_name
 
         self.OpenProcess = open_process
         self.GetExitCodeProcess = get_exit_code_process
@@ -1054,6 +1065,33 @@ def test_windows_process_check_counts_an_exited_process_as_gone(monkeypatch, han
                         raising=False)
     assert cli_module._is_process_running(4242) is running
     assert kernel32.closed == ([handle] if handle else [])
+
+
+def _fake_windows(monkeypatch, kernel32):
+    import ctypes
+
+    from sentinel import cli as cli_module
+
+    monkeypatch.setattr(cli_module.os, "name", "nt")
+    monkeypatch.setattr(ctypes, "WinDLL", lambda name, **kwargs: kernel32, raising=False)
+    return cli_module
+
+
+@pytest.mark.parametrize("image, check", [
+    ("C:\\Program Files\\sentinel\\sentinel.exe", "sentinel"),
+    ("C:\\Python313\\python.exe", "sentinel"),
+    ("C:\\Windows\\notepad.exe", '"notepad.exe"'),
+    ("C:\\x\\sentinel-server.exe", '"sentinel-server.exe"'),
+    (None, "a program whose command line could not be read"),
+])
+def test_windows_server_check_reads_the_image_name(monkeypatch, image, check):
+    """Windows shows no command line here, but the image name: only
+    Sentinel's binary or a Python interpreter is taken for the server, so
+    stop never runs taskkill on another program that got the PID."""
+    kernel32 = _FakeKernel32(88, 259, image)
+    cli_module = _fake_windows(monkeypatch, kernel32)
+    assert cli_module._server_check(4242) == check
+    assert kernel32.closed == [88, 88]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="calls the real kernel32")
