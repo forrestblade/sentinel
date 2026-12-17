@@ -341,7 +341,18 @@ fn stop(config_path: PathBuf) -> Result<(), String> {
             );
             return Ok(());
         }
-        ServerCheck::Sentinel => terminate_process(pid).is_ok(),
+        ServerCheck::Sentinel => match terminate_process(pid) {
+            Ok(()) => true,
+            // Still there: not ours to signal (another user's server), or
+            // no taskkill on Windows. Nothing was stopped; keep the file.
+            Err(_) if is_process_running(pid) => {
+                return Err(format!(
+                    "Sentinel (PID {pid}) is running but stop could not signal it; it may be \
+                     another user's. Left the PID file."
+                ));
+            }
+            Err(_) => false,
+        },
         ServerCheck::Gone => false,
     };
     if stopped && !wait_until_gone(pid, &pid_path) {
@@ -727,32 +738,52 @@ fn is_process_running(pid: i32) -> bool {
         Ok(output) if cfg!(windows) => {
             String::from_utf8_lossy(&output.stdout).contains(pid.as_str())
         }
-        Ok(output) => output.status.success(),
+        Ok(output) if output.status.success() => true,
+        // `kill -0` exits 1 both for no such process and for another
+        // user's (EPERM); kill(2) tells them apart.
         #[cfg(unix)]
-        Err(_) => signal_without_program(&pid, 0),
+        Ok(_) => signal_without_program(&pid, 0) == Signalled::NotPermitted,
+        #[cfg(unix)]
+        Err(_) => signal_without_program(&pid, 0) != Signalled::NoProcess,
         #[cfg(not(unix))]
-        Err(_) => false,
+        _ => false,
     }
+}
+
+/// What kill(2) did.
+#[cfg(unix)]
+#[derive(Debug, PartialEq)]
+enum Signalled {
+    Sent,
+    /// The process exists, but we may not signal it: another user's (EPERM).
+    NotPermitted,
+    /// No such process, or a PID we refuse to pass on.
+    NoProcess,
 }
 
 /// kill(2) itself, for a system with no `kill` program we can run: it comes
 /// with procps, which minimal Linux images (Debian slim, for one) leave out,
 /// and one without its execute bit or on a noexec mount fails the same. The
 /// program stays first so tests can put a fake one on PATH. Signal 0 only
-/// asks whether the process exists. Like `kill -0` and Python's os.kill,
-/// it answers false for a process we may not signal (EPERM): another
-/// user's process is not our server.
+/// asks whether the process exists.
 #[cfg(unix)]
-fn signal_without_program(pid: &str, signal: std::ffi::c_int) -> bool {
+fn signal_without_program(pid: &str, signal: std::ffi::c_int) -> Signalled {
     unsafe extern "C" {
         fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
     }
+    const EPERM: i32 = 1;
     // 0 or a negative PID would signal a whole process group or every process.
     let Some(pid) = pid.parse::<std::ffi::c_int>().ok().filter(|pid| *pid > 0) else {
-        return false;
+        return Signalled::NoProcess;
     };
     // SAFETY: kill takes two integers and touches none of our memory.
-    unsafe { kill(pid, signal) == 0 }
+    if unsafe { kill(pid, signal) } == 0 {
+        Signalled::Sent
+    } else if std::io::Error::last_os_error().raw_os_error() == Some(EPERM) {
+        Signalled::NotPermitted
+    } else {
+        Signalled::NoProcess
+    }
 }
 
 fn terminate_process(pid: i32) -> Result<(), String> {
@@ -773,7 +804,7 @@ fn terminate_process(pid: i32) -> Result<(), String> {
     #[cfg(unix)]
     if status.is_err() {
         const SIGTERM: std::ffi::c_int = 15;
-        return if signal_without_program(&pid, SIGTERM) {
+        return if signal_without_program(&pid, SIGTERM) == Signalled::Sent {
             Ok(())
         } else {
             Err(format!("Could not terminate PID {pid}"))
@@ -1089,12 +1120,30 @@ mod tests {
         }
         // SAFETY: geteuid takes nothing and cannot fail.
         let root = unsafe { geteuid() } == 0;
-        assert!(signal_without_program(&std::process::id().to_string(), 0));
-        assert_eq!(signal_without_program("1", 0), root);
-        assert!(!signal_without_program("2147483647", 0));
-        assert!(!signal_without_program("0", 0));
-        assert!(!signal_without_program("-1", 0));
-        assert!(!signal_without_program("x", 0));
+        let own = std::process::id().to_string();
+        assert_eq!(signal_without_program(&own, 0), Signalled::Sent);
+        let init = if root {
+            Signalled::Sent
+        } else {
+            Signalled::NotPermitted
+        };
+        assert_eq!(signal_without_program("1", 0), init);
+        for pid in ["2147483647", "0", "-1", "x"] {
+            assert_eq!(
+                signal_without_program(pid, 0),
+                Signalled::NoProcess,
+                "{pid}"
+            );
+        }
+    }
+
+    /// Another user's process (PID 1 unless we are root) exists, with or
+    /// without the `kill` program, which exits 1 for it as for no process.
+    #[cfg(unix)]
+    #[test]
+    fn is_process_running_finds_another_users_process() {
+        assert!(is_process_running(1));
+        assert!(!is_process_running(i32::MAX));
     }
 
     /// stop's race: the server removed its PID file between stop's read and

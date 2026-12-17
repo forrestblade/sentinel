@@ -1015,13 +1015,20 @@ fn stop_signals_a_process_run_as_sentinel_start() {
 }
 
 /// A server that exits between the check and the SIGTERM (the fake `kill`
-/// finds it with `-0`, then fails `-TERM`) was not running: stop says so,
-/// not "stopped", and removes the stale PID file.
+/// finds it with `-0`, fails `-TERM`, and finds nothing after that) was not
+/// running: stop says so, not "stopped", and removes the stale PID file.
 #[cfg(unix)]
 #[test]
 fn stop_reports_a_server_gone_before_the_sigterm_as_stale() {
     let dir = TempDir::new().unwrap();
-    let (path, kill_log) = path_with_fake_kill_exiting(&dir, "[ \"$1\" = -0 ]");
+    let gone = dir.path().join("gone");
+    let (path, kill_log) = path_with_fake_kill_exiting(
+        &dir,
+        &format!(
+            "[ \"$1\" = -TERM ] && touch '{0}' && exit 1\n[ ! -e '{0}' ]",
+            gone.display()
+        ),
+    );
     let config_path = write_config(&dir);
     let config = load_config(&config_path).unwrap();
     let data_dir = std::path::PathBuf::from(&config.server.data_dir);
@@ -1039,9 +1046,41 @@ fn stop_reports_a_server_gone_before_the_sigterm_as_stale() {
         .stdout("Sentinel was not running (stale PID file).\n");
     assert_eq!(
         fs::read_to_string(&kill_log).unwrap(),
-        format!("-0 {pid}\n-TERM {pid}\n")
+        format!("-0 {pid}\n-TERM {pid}\n-0 {pid}\n")
     );
     assert!(!pid_path.exists());
+}
+
+/// A SIGTERM that fails while the process is still there (another user's
+/// server, which `kill` may not signal) stopped nothing: stop says so,
+/// exits 1 and keeps the PID file.
+#[cfg(unix)]
+#[test]
+fn stop_keeps_the_pid_file_when_sigterm_fails_and_the_server_lives() {
+    let dir = TempDir::new().unwrap();
+    let (path, kill_log) = path_with_fake_kill_exiting(&dir, "[ \"$1\" = -0 ]");
+    let config_path = write_config(&dir);
+    let config = load_config(&config_path).unwrap();
+    let data_dir = std::path::PathBuf::from(&config.server.data_dir);
+    fs::create_dir_all(&data_dir).unwrap();
+    let server = Bystander::fake_server();
+    let pid = server.pid();
+    let pid_path = data_dir.join("sentinel.pid");
+    fs::write(&pid_path, &pid).unwrap();
+
+    bin()
+        .env("PATH", path)
+        .args(["--config", config_path.to_str().unwrap(), "stop"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!(
+            "Sentinel (PID {pid}) is running but stop could not signal it"
+        )));
+    assert_eq!(
+        fs::read_to_string(&kill_log).unwrap(),
+        format!("-0 {pid}\n-TERM {pid}\n-0 {pid}\n")
+    );
+    assert!(pid_path.exists());
 }
 
 /// A start that wrote its own PID file after the stopped server removed its
@@ -1368,11 +1407,11 @@ fn is_root() -> bool {
     unsafe { geteuid() == 0 }
 }
 
-/// A PID file naming another user's process (PID 1 here, as after a reboot
-/// hands the PID to a system daemon) gets the same answer with and without
-/// a `kill` program: `kill -0` fails with EPERM, and so does Python's
-/// os.kill, so both call the file stale. Never signals PID 1: the check is
-/// signal 0, and the test does not run as root.
+/// A PID file naming another user's live process (PID 1 here) gets the
+/// same answer with and without a `kill` program: the process exists
+/// (EPERM), it does not look like a server, so status and stop leave it
+/// and the PID file alone. Never signals PID 1: the check is signal 0, and
+/// the test does not run as root.
 #[cfg(unix)]
 #[test]
 fn a_pid_of_another_user_reads_the_same_without_a_kill_program() {
@@ -1396,14 +1435,16 @@ fn a_pid_of_another_user_reads_the_same_without_a_kill_program() {
             .args(["--config", config_path.to_str().unwrap(), "status"])
             .assert()
             .success()
-            .stdout(predicate::str::contains("Server: not running (stale PID)"));
+            .stdout(predicate::str::contains("Server: unknown (PID 1 is "));
         bin()
             .env("PATH", path)
             .args(["--config", config_path.to_str().unwrap(), "stop"])
             .assert()
             .success()
-            .stdout("Sentinel was not running (stale PID file).\n");
-        assert!(!pid_path.exists(), "{path:?}");
+            .stdout(predicate::str::starts_with(
+                "Sentinel may still be running: PID 1 is ",
+            ));
+        assert!(pid_path.exists(), "{path:?}");
     }
 }
 
