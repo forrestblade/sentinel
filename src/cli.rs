@@ -461,8 +461,12 @@ fn server_check(pid: i32, pid_path: &std::path::Path) -> ServerCheck {
         return ServerCheck::Gone;
     }
     if cfg!(windows) {
-        // tasklist does not show command lines; Windows keeps the old check.
-        return ServerCheck::Sentinel;
+        // tasklist shows no command line, only the image name.
+        return match windows_image(pid) {
+            Some(image) if is_server_image(&image) => ServerCheck::Sentinel,
+            Some(image) => ServerCheck::Other(Some(image)),
+            None => ServerCheck::Other(None),
+        };
     }
     match process_args(pid) {
         Some(args) if is_server_command(&args) => ServerCheck::Sentinel,
@@ -722,22 +726,47 @@ fn parse_procargs2(bytes: &[u8]) -> Option<Vec<String>> {
     (args.len() == argc).then_some(args)
 }
 
+/// The image name (`sentinel.exe`) of the process with this PID, from
+/// `tasklist`, or None if it lists no such process or cannot be run.
+fn windows_image(pid: i32) -> Option<String> {
+    let pid = pid.to_string();
+    let output = std::process::Command::new("tasklist")
+        .args(["/FO", "CSV", "/NH", "/FI", &format!("PID eq {pid}")])
+        .output()
+        .ok()?;
+    tasklist_image(&String::from_utf8_lossy(&output.stdout), &pid)
+}
+
+/// The image name on the line of `tasklist /FO CSV /NH` output whose PID
+/// column is `pid`. Other output ("INFO: No tasks...", in the system's
+/// language) has no such line.
+fn tasklist_image(output: &str, pid: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        let mut fields = line.trim().strip_prefix('"')?.split("\",\"");
+        let image = fields.next()?;
+        (fields.next()? == pid).then(|| image.to_string())
+    })
+}
+
+/// Sentinel's own binary or a Python interpreter, the images a server runs
+/// as on Windows.
+fn is_server_image(image: &str) -> bool {
+    matches!(
+        image.to_ascii_lowercase().as_str(),
+        "sentinel.exe" | "sentinel"
+    ) || is_python(image)
+}
+
 /// Whether a process with this PID exists, as the Python CLI checks it.
 fn is_process_running(pid: i32) -> bool {
+    if cfg!(windows) {
+        return windows_image(pid).is_some();
+    }
     let pid = pid.to_string();
-    let output = if cfg!(windows) {
-        std::process::Command::new("tasklist")
-            .args(["/NH", "/FI", &format!("PID eq {pid}")])
-            .output()
-    } else {
-        std::process::Command::new("kill")
-            .args(["-0", pid.as_str()])
-            .output()
-    };
+    let output = std::process::Command::new("kill")
+        .args(["-0", pid.as_str()])
+        .output();
     match output {
-        Ok(output) if cfg!(windows) => {
-            String::from_utf8_lossy(&output.stdout).contains(pid.as_str())
-        }
         Ok(output) if output.status.success() => true,
         // `kill -0` exits 1 both for no such process and for another
         // user's (EPERM); kill(2) tells them apart.
@@ -1175,6 +1204,52 @@ mod tests {
         fs::write(&path, " 42\n").unwrap();
         assert_eq!(read_pid_file(&path).unwrap(), Some("42".to_string()));
         assert!(read_pid_file(dir.path()).is_err());
+    }
+
+    /// `tasklist /FO CSV /NH` lines: the image name of the line whose PID
+    /// column is the PID, not of a line that merely contains its digits.
+    #[test]
+    fn tasklist_image_reads_the_pid_column() {
+        let output = "\"System Idle Process\",\"0\",\"Services\",\"0\",\"8 K\"\r\n\
+                      \"sentinel.exe\",\"1234\",\"Console\",\"1\",\"12,000 K\"\r\n\
+                      \"notepad.exe\",\"123\",\"Console\",\"1\",\"1,234 K\"\r\n";
+        assert_eq!(
+            tasklist_image(output, "1234").as_deref(),
+            Some("sentinel.exe")
+        );
+        assert_eq!(
+            tasklist_image(output, "123").as_deref(),
+            Some("notepad.exe")
+        );
+        assert_eq!(tasklist_image(output, "12"), None);
+        assert_eq!(tasklist_image(output, "000"), None);
+        let none = "INFO: No tasks are running which match the specified criteria.\r\n";
+        assert_eq!(tasklist_image(none, "1234"), None);
+        assert_eq!(tasklist_image("", "1234"), None);
+    }
+
+    /// The images a server runs as on Windows: the Rust binary, or Python's
+    /// interpreter (the console script's launcher starts one, and --daemon
+    /// runs it directly).
+    #[test]
+    fn server_images() {
+        for image in [
+            "sentinel.exe",
+            "SENTINEL.EXE",
+            "python.exe",
+            "python3.13.exe",
+        ] {
+            assert!(is_server_image(image), "{image}");
+        }
+        for image in [
+            "notepad.exe",
+            "svchost.exe",
+            "pythonw.exe",
+            "sentinel-server.exe",
+            "",
+        ] {
+            assert!(!is_server_image(image), "{image}");
+        }
     }
 
     fn args(line: &[&str]) -> Vec<String> {
