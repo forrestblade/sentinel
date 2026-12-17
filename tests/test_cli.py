@@ -1074,12 +1074,34 @@ def test_windows_process_check_counts_an_exited_process_as_gone(monkeypatch, han
     from sentinel import cli as cli_module
 
     kernel32 = _FakeKernel32(handle, exit_code)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 87, raising=False)
     monkeypatch.setattr(cli_module.os, "name", "nt")
     monkeypatch.setattr(ctypes, "WinDLL", lambda name, **kwargs: kernel32, raising=False)
     monkeypatch.setattr(ctypes, "windll", type("windll", (), {"kernel32": kernel32}),
                         raising=False)
     assert cli_module._is_process_running(4242) is running
     assert kernel32.closed == ([handle] if handle else [])
+
+
+@pytest.mark.parametrize("last_error, running", [
+    (87, False),    # ERROR_INVALID_PARAMETER: no process has the PID
+    (5, True),      # ERROR_ACCESS_DENIED: another user's process, or a protected one
+    (6, True),      # anything else cannot tell, so the process may be there
+    (0, True),
+])
+def test_windows_process_check_counts_only_no_such_process_as_gone(monkeypatch, last_error,
+                                                                   running):
+    """OpenProcess also fails for a process this user may not open. Only
+    ERROR_INVALID_PARAMETER means the PID is free; any other failure counts
+    as alive, as EPERM does on macOS and Linux, so stop keeps the PID file
+    and start does not take a running server's place."""
+    import ctypes
+
+    kernel32 = _FakeKernel32(0, None)
+    cli_module = _fake_windows(monkeypatch, kernel32)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: last_error, raising=False)
+    assert cli_module._is_process_running(4242) is running
+    assert kernel32.closed == []
 
 
 def _fake_windows(monkeypatch, kernel32):

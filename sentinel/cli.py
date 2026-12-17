@@ -39,6 +39,7 @@ def _kernel32():
 
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+ERROR_INVALID_PARAMETER = 87
 
 
 def _windows_image(pid: int) -> str | None:
@@ -70,7 +71,10 @@ def _is_process_running(pid: int) -> bool:
         kernel32 = _kernel32()
         handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not handle:
-            return False
+            # Only a free PID gives ERROR_INVALID_PARAMETER. Access denied (another
+            # user's or a protected process) or any other failure cannot tell,
+            # so the process counts as alive, as EPERM does on POSIX.
+            return ctypes.get_last_error() != ERROR_INVALID_PARAMETER
         # The process object outlives the process while anyone holds a handle
         # to it (its parent's Popen, say), so OpenProcess alone also finds a
         # process that has exited.
