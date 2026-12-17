@@ -1251,6 +1251,17 @@ fn stop_terminates_running_server() {
     let pid_path = data_dir.join("sentinel.pid");
     wait_until(|| pid_path.exists() && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
 
+    // status sees the live server first: through tasklist on Windows,
+    // where this is the one test of status against a real server.
+    bin()
+        .args(["--config", config_path.to_str().unwrap(), "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "Server: running (PID {})",
+            server.0.id()
+        )));
+
     let stop = bin()
         .args(["--config", config_path.to_str().unwrap(), "stop"])
         .output()
